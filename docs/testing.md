@@ -35,14 +35,15 @@ across them (`test_frontends_parity.py`: identical pixels and identical
 read-back from CLI, Python and HTTP — for `--id` stamps too). The ID format is
 `test_wmid.py`, the ledger `test_ledger.py` (including several processes writing
 at once), and `--id` end to end — every layer, batch, video, `extract` with and
-without a key, a resized or recompressed copy, a junk LSB decode — `test_id_ledger.py`; mirrored
+without a seed, a resized or recompressed copy, a junk LSB decode — `test_id_ledger.py`; mirrored
 copies (every orientation, an odd image size, a JPEG re-save, the ordering rule that stops junk text
 beating a mirrored ID, and `extract`'s wording) `test_orient.py`; the per-layer report of `extract` (every layer's own outcome, why a layer was not
 checked, the disagreement warning, the plain-decode shortcut, video) `test_extract_layers.py`; crop re-alignment (grid filter == DCT correlations, off-grid / left-right / mirrored
-crops, JPEG, mark-free images, the width limit, `extract`, video, the mirroring label with several ledger keys, the pre-screen, crop + resize) `test_resync.py`.
-That file's given-key test (`extract --ss-key` on a crop, with and without `--no-resync`) asserts "no ID read, the crop search did not run, and
+crops, JPEG, mark-free images, the width limit, `extract`, video, the mirroring label with several ledger seeds, the pre-screen, crop + resize) `test_resync.py`.
+That file's given-seed test (`extract --ss-seed` on a crop, with and without `--no-resync`) asserts "no ID read, the crop search did not run, and
 nothing found or the report says `--rescale`" rather than "nothing found", because the plain decoders can return junk (previous bullet of
 *Known limitations*); six recorded crops that make the LSB layer return junk run it every time, not one run in fifteen.
+The LSB reader's "nothing here" for a never-stamped picture (a 2°-rotated smooth picture, periodic patterns, constructed bit streams: control-character payloads, a lone copy, a neighbour with a broken header) and what it still reads (crops that keep two copies; a short payload needs more repeats - 2 for an ID, 4 for "@me", 6 for one character - and a narrow crop is asked for fewer) is `test_lsb_junk.py`. The strip-wise embedder and reader (equivalence to the float64 whole-image versions, independence of the strip size, a bytes-per-pixel ceiling) is `test_spread_memory.py`.
 transparent PNGs (every embedder keeps alpha: alpha 0 / partial / 255 / a ramp / a palette image) and phone-photo orientation (all 8 EXIF values, a JPEG with `--author`/`--id`, orientation plus alpha) `test_alpha_orientation.py`; output formats beyond PNG (transparent input to JPEG/BMP is laid on white before stamping, alpha kept exactly in WebP/TIFF, which hidden marks each format keeps and whether the LSB warning is true, orientation in WebP/TIFF, every input/output extension pair, formats without a metadata writer, the Pillow RGBA-TIFF orientation bug as a strict xfail) `test_output_formats.py`.
 `conftest.py` points the default ledger at a per-test path, so no test touches a
 real `~/.watermark-tool/ledger.sqlite3`. `test_web_client.py` runs the JavaScript

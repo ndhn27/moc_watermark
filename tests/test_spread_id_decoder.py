@@ -79,16 +79,19 @@ def test_any_phase_offset_decodes_on_synthetic_correlations():
 
 def test_recovers_when_no_header_survives_but_the_sum_is_clean():
     # Raw bit error rate ~30%: the chance that ALL 32 header bits of one repeat are right is 0.7**32 ~ 1e-5, so
-    # find_spread_spectrum_payload() (which bootstraps from an exact header) has nothing to start from - yet 42
-    # summed repeats leave a per-bit z of ~3.4, i.e. the payload is there. This is "signal intact, decoder
-    # loses sync" (bench/results/P1-NOTES.md) in miniature.
+    # the hard bootstrap of find_spread_spectrum_payload() (which starts from an exact header) has nothing to start
+    # from - yet 42 summed repeats leave a per-bit z of ~3.4, i.e. the payload is there. This is "signal intact,
+    # decoder loses sync" (bench/results/P1-NOTES.md) in miniature. The decoder's soft length-header stage
+    # (spread._soft_header_candidates) now reads such a mark as text too; `soft_header=False` is the decoder as it
+    # was, which is what the first assertion pins.
     wm = _valid_id(5)
     bits = np.array(wmcore.text_to_bits(wm), dtype=float) * 2 - 1
     rng = np.random.default_rng(11)
     corrs = np.tile(bits, 42) + rng.normal(0, 1.0 / 0.5244, 42 * 112)
     raw_ber = float(np.mean((corrs > 0) != (np.tile(bits, 42) > 0)))
     assert 0.25 < raw_ber < 0.35
-    assert wmcore.find_spread_spectrum_payload(corrs) != wm
+    assert wmcore.find_spread_spectrum_payload(corrs, soft_header=False) != wm
+    assert wmcore.find_spread_spectrum_payload(corrs) == wm
     assert wmcore.find_spread_spectrum_id(corrs) == wm
 
 

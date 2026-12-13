@@ -4,21 +4,24 @@
 
 Every layer of this tool dies in a different way (recompression, a resize, a crop, a re-encode, a
 stripped header), which is why they are stacked. Until `--id`, each layer carried whatever text you
-gave it, and reading the `spread` mark back needed the exact `--ss-key` — which nothing stored (the
+gave it, and reading the `spread` mark back needed the exact `--ss-seed` — which nothing stored (the
 CLI printed it once, "SAVE THIS"). `--id` fixes both:
 
 - **One short ID per output file** — 10 characters (Crockford base32: 8 random characters = 40 bits,
   plus 2 check characters), shown as `K3M9-QXR2-T4`. The same ID goes into every layer that can carry
   it: the hidden mark (in place of the long text; `--invisible`), the image metadata (PNG text chunk
   `WatermarkID`, JPEG EXIF `ImageUniqueID`), the C2PA manifest (schema.org `identifier`, `wmid:…`;
-  `--c2pa`), and — only if you ask, `--grid-id` — the visible grid.
+  `--c2pa`), and — only if you ask, `--grid-id` — the visible grid. A layer counts as carrying the ID only
+  if the saved file keeps it: with `--invisible-mode lsb` and a JPEG or WebP output the encoder wipes the
+  LSB mark (you get a warning), so `lsb` is **not** listed in `id_layers`, the ledger's `layers` or the
+  "carried by" note — for such a file that is the metadata layer only, or no layer at all for WebP.
 - **A ledger** — one SQLite file, `~/.watermark-tool/ledger.sqlite3` (or `--ledger PATH`, or
-  `$WATERMARK_TOOL_LEDGER`), created `0600` because it stores spread-spectrum keys. One row per ID: the
+  `$WATERMARK_TOOL_LEDGER`), created `0600` (owner-only from the moment the file exists, not chmod-ed afterwards) because it stores spread-spectrum seeds. One row per ID: the
   input and output file names, the SHA-256 of the input and of the **finished** output (after metadata
   and C2PA), the hidden-mark scheme, key and strength, which layers carry the ID, and the settings. The
   row is written *before* the file is stamped (`pending`) and completed afterwards, so a crash can't
   release an image whose ID the ledger has never heard of.
-- **`extract` needs nothing but the file.** With no `--ss-key` it tries every key the ledger recorded
+- **`extract` needs nothing but the file.** With no `--ss-seed` it tries every seed the ledger recorded
   (newest first) and accepts only a well-formed ID. It then reports the ledger record and whether the
   file is **byte-identical** to the recorded output. The `spread` layer is read by an ID-aware decoder
   first (below), then by the text decoder, so text payloads read back exactly as before.
@@ -48,9 +51,9 @@ CLI printed it once, "SAVE THIS"). `--id` fixes both:
 python3 cli/watermark.py in.jpg out.jpg --text "@yourhandle" --id --invisible --invisible-mode spread --c2pa
 #   Watermark ID: XT55-RS4D-Z0 (carried by: spread, metadata, c2pa); recorded in ~/.watermark-tool/ledger.sqlite3. ...
 
-python3 cli/extract_invisible.py suspect.jpg           # no key: the ledger's keys are tried
+python3 cli/extract_invisible.py suspect.jpg           # no seed: the ledger's seeds are tried
 #   Watermark ID: XT55-RS4D-Z0
-#   (found in the spread-spectrum mark, with a key from the ledger)
+#   (found in the spread-spectrum mark, with a seed from the ledger)
 #   Ledger: stamped 2026-09-20T21:03:10+00:00 from 'in.jpg' as 'out.jpg' (image).
 #   Layers that carry this ID: spread, metadata, c2pa.
 #   This file is NOT byte-identical to the recorded output: it was re-encoded or edited after stamping -
@@ -58,15 +61,15 @@ python3 cli/extract_invisible.py suspect.jpg           # no key: the ledger's ke
 
 python3 cli/extract_invisible.py reposted.jpg --layers   # a re-upload: metadata stripped, pixels recompressed
 #   Watermark ID: XT55-RS4D-Z0
-#   (found in the spread-spectrum mark, with a key from the ledger)
+#   (found in the spread-spectrum mark, with a seed from the ledger)
 #   ...
 #   This file, layer by layer (each checked on its own - a hit in one says nothing about the others):
 #     LSB mark:             nothing readable
-#     spread-spectrum mark: found XT55-RS4D-Z0 (1 of 1 ledger key(s) tried)
+#     spread-spectrum mark: found XT55-RS4D-Z0 (1 of 1 ledger seed(s) tried)
 #     image metadata:       nothing readable
 #     C2PA manifest:        nothing readable
 
-python3 cli/wm_ledger.py show XT55-RS4D-Z0             # everything on record (--secrets adds the key + settings)
+python3 cli/wm_ledger.py show XT55-RS4D-Z0             # everything on record (--secrets adds the seed + settings)
 python3 cli/wm_ledger.py find suspect.jpg              # is this exact file one we stamped? (by SHA-256)
 python3 cli/wm_ledger.py list                          # newest first
 ```
@@ -74,15 +77,15 @@ python3 cli/wm_ledger.py list                          # newest first
 ```python
 r = wmapp.watermark("in.jpg", "out.jpg", text="@me", stamp_id=True, invisible=True, invisible_mode="spread")
 r.wm_id, r.id_layers                       # "XT55RS4DZ0", ["spread", "metadata"]
-res = wmapp.extract("suspect.jpg")         # no key; res.wm_id, res.record, res.exact_match, res.scheme
+res = wmapp.extract("suspect.jpg")         # no seed; res.wm_id, res.record, res.exact_match, res.scheme
 [(l.layer, l.status) for l in res.layers]  # [("lsb","none"), ("spread","found"), ("metadata","none"), ("c2pa","none")]
 ```
 
-**Batches** get one ID per file (they share one `--ss-key`, as before, so the ledger lists it once).
+**Batches** get one ID per file (they share one `--ss-seed`, as before, so the ledger lists it once).
 `--id-value` names one specific ID and so can't be used with `--batch`; an ID already in the ledger is
 refused. **Video** can now also carry the ID in a hidden mark, same as images: add `--invisible
 --invisible-mode spread` (see [Video support](video.md#video-support) for what's different about it there
-- a higher default `--ss-alpha`, per-segment key rotation, `extract_invisible.py` scanning every
+- a higher default `--ss-alpha`, per-segment seed rotation, `extract_invisible.py` scanning every
 frame). Without that, a video's ID lives only in the visible grid (`--grid-id`) and the C2PA
 manifest (`--c2pa`); `--id` on a video with none of the three prints a warning, because then the ID
 is recorded in the ledger but written into nothing the file carries.
@@ -94,11 +97,17 @@ is recorded in the ledger but written into nothing the file carries.
   what I stamped", but for a re-encoded copy it can't tell "my image, recompressed" from "someone else's
   image carrying my ID". (Storing a perceptual hash in the ledger to compare content is not implemented.)
   The [threat model](threat-model.md) applies unchanged.
-- **Not a secret.** The `--ss-key` is still a reproducibility value, not access control: roughly one
-  wrong key in four still decodes a text payload, and a bit more often an ID (about 3 in 10 on
-  synthetic images, see the next bullet; with `--resync` on, which retries the decode on a few shifted
-  block grids, far more often — see "Crop resync"). The ID's check characters are what let `extract` accept a
-  decode from a key that isn't the recorded one, and reject the junk other wrong keys produce.
+- **The seed is not a secret, and the ID is readable without it.** `--ss-seed` (formerly `--ss-key`) is a
+  reproducibility value, not access control: one of 65,536 patterns, shared by every block. Roughly one wrong seed in
+  four still decodes a text payload, and an ID considerably more often: **15–27%** of random wrong seeds on four
+  real photos of 0.2–0.3 MP and **38–41%** at ~1 MP (1,200 seeds each, intact lossless copies; a reviewer got
+  24.5%, 41.2% and 32% on three of their own photos). The rate rises with picture size toward about 40% on ordinary photographs (the share of wrong seeds whose pattern overlaps the
+  real one positively; more where much of the picture is black or white), see [Invisible marks](invisible-marks.md). JPEG or a
+  resize lowers it without removing it (38% / 27% / 19% after JPEG 90 / 75 / 50, nine pictures of 0.5-8 MP), and
+  with `--resync` on, which retries the decode on a few shifted block grids, it is higher still (see "Crop resync").
+  The ID's check characters are what let `extract` accept a decode from a seed that isn't the recorded one, and reject
+  the junk other wrong seeds produce. Treat the ID as a label that points into *your* ledger: anyone can read it, copy
+  it into another file, or strip it, with or without the seed.
 - **Not a robustness upgrade over a short handle.** A shorter payload means more repeats per image, and
   that matters only for *sentence-length* payloads on *small* images: on synthetic 640×480 images a
   10-byte ID, an 11-byte handle and a 99-byte sentence were all detected 16/16 under every gated attack,
@@ -117,9 +126,9 @@ is recorded in the ledger but written into nothing the file carries.
   and a JPEG q20 re-save through the full pipeline (0/6 → 4/6): 17 more images read, none fewer, in 1968
   paired synthetic trials. It never returned a wrong string (the text decoder returned 28, 24 of them on
   crops it isn't built for), and 0/400 synthetic and 0/28 photo mark-free images produced an ID. **The
-  cost:** a wrong key reads the *right* ID more often — 29% of wrong keys on synthetic images (vs 17% for
+  cost:** a wrong seed reads the *right* ID more often — 29% of wrong seeds on synthetic images (vs 17% for
   the text decoder; 24% vs 21% on the 7 photos, a difference that size can't resolve). It is the true ID,
-  never a different one, but it is one more reason not to lean on `--ss-key` as a secret. `--rescale` reads
+  never a different one, but it is one more reason not to lean on `--ss-seed` as a secret. `--rescale` reads
   with it too, at every candidate size (`bench/results/P2-NOTES.md` §6): on resized copies it read 8 more
   synthetic and 3 more photo trials than the text decoder and lost none — but those come from 3 of 24
   synthetic images and 2 of 7 photos, all of them cases where the text decoder had lost a mark that was
@@ -127,10 +136,10 @@ is recorded in the ledger but written into nothing the file carries.
   patterns (checkerboards, stripes, grid lines; 10 hand-made images) the text decoder returned junk — accepted as
   a payload in 2 of 30 searches, both from the plain decode of a grid-lines image — while the ID reader never
   returned an ID (0 in 660 decode attempts; its own search accepted 0/30): a sign that the text decoder's false
-  positives are real, not a rate. Wrong keys still read the true ID through the resize search about one time in
+  positives are real, not a rate. Wrong seeds still read the true ID through the resize search about one time in
   five (23% vs 19% for the text decoder at 320×240, n=100, intervals overlapping).
-- **Keep the ledger.** It is what turns an ID back into a file, a date and a key. Back it up; don't
-  publish it (it holds keys). Lose it and the IDs are still readable, but nothing says what they mean.
+- **Keep the ledger.** It is what turns an ID back into a file, a date and a seed. Back it up; don't
+  publish it (it holds seeds). Lose it and the IDs are still readable, but nothing says what they mean.
   Local disk only — SQLite file locking is unreliable on network filesystems.
 - **`--grid-id` makes the grid text longer** (wider tiles, a little more conspicuous). Measured effect on
   the hidden spread mark: none detectable — 16/16 in every configuration at 640×480 after identity, JPEG
@@ -152,4 +161,4 @@ is recorded in the ledger but written into nothing the file carries.
   grid to image size). Details in `bench/results/P1-NOTES.md`.
 - **The web page's client-side mode has no ledger** (it is a static canvas approximation). In *Full
   pipeline* mode the server records into its own ledger (`serve.py --ledger`); a request can't choose the
-  ledger file, and `/api/extract` returns the record without the key or settings.
+  ledger file, and `/api/extract` returns the record without the seed or settings.

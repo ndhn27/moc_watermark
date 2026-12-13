@@ -70,10 +70,10 @@ def _http_extract(srv, data, spec):
 
 # One job exercising the visible grid, a blend mode, jitter seed, an invisible spread-spectrum mark and metadata.
 JOB = dict(text="@parity", seed=7, blend="multiply", ink=0.4, opacity=100, spacing=180, font_size=28, angle=25,
-           invisible=True, invisible_mode="spread", ss_key=KEY, ss_alpha=13.0, author="Jane", copyright_text="CC")
+           invisible=True, invisible_mode="spread", ss_seed=KEY, ss_alpha=13.0, author="Jane", copyright_text="CC")
 CLI_ARGS = ["--text", "@parity", "--seed", "7", "--blend", "multiply", "--ink", "0.4", "--opacity", "100",
             "--spacing", "180", "--font-size", "28", "--angle", "25", "--invisible", "--invisible-mode", "spread",
-            "--ss-key", str(KEY), "--ss-alpha", "13.0", "--author", "Jane", "--copyright", "CC"]
+            "--ss-seed", str(KEY), "--ss-alpha", "13.0", "--author", "Jane", "--copyright", "CC"]
 
 
 def test_cli_python_api_and_http_produce_identical_pixels(tmp_path, http):
@@ -89,7 +89,7 @@ def test_cli_python_api_and_http_produce_identical_pixels(tmp_path, http):
     assert a.shape == (480, 640, 4)
     assert np.array_equal(a, b), "CLI and Python API diverged"
     assert np.array_equal(a, c), "HTTP and CLI diverged"
-    assert meta["ss_key"] == KEY
+    assert meta["ss_seed"] == KEY
 
 
 def test_a_transparent_source_is_flattened_the_same_way_by_every_front_end(tmp_path, http):
@@ -126,18 +126,23 @@ def test_the_hidden_mark_reads_back_the_same_through_every_front_end(tmp_path, h
     out = str(tmp_path / "out.png")
     assert _cli("watermark.py", src, out, *CLI_ARGS).returncode == 0
 
-    cli = _cli("extract_invisible.py", out, "--ss-key", KEY)
-    api = wmapp.extract(out, ss_key=KEY)
+    cli = _cli("extract_invisible.py", out, "--ss-seed", KEY)
+    api = wmapp.extract(out, ss_seed=KEY)
     with open(out, "rb") as fh:
-        over_http = _http_extract(http, fh.read(), {"ss_key": KEY})
+        over_http = _http_extract(http, fh.read(), {"ss_seed": KEY})
 
     assert cli.returncode == 0 and cli.stdout.splitlines() == api.report_lines() == over_http["message"].split("\n")
     assert api.text == over_http["text"] == "@parity"
 
-    wrong_cli = _cli("extract_invisible.py", out, "--ss-key", KEY + 1)
-    wrong_api = wmapp.extract(out, ss_key=KEY + 1)
+    # A wrong key that does not read the mark. (KEY + 1 would: its spreading sequence correlates 0.125 with KEY's,
+    # and a mark can be read through a correlated key - the key is a reproducibility value, not a secret, see
+    # docs/invisible-marks.md. The decoder's soft length-header stage reads through such a key more often than the
+    # hard bootstrap did; every front end agrees on that too, which is what this test is about.)
+    wrong = KEY + 2
+    wrong_cli = _cli("extract_invisible.py", out, "--ss-seed", wrong)
+    wrong_api = wmapp.extract(out, ss_seed=wrong)
     with open(out, "rb") as fh:
-        wrong_http = _http_extract(http, fh.read(), {"ss_key": KEY + 1})
+        wrong_http = _http_extract(http, fh.read(), {"ss_seed": wrong})
     assert wrong_cli.returncode == 1 and not wrong_api.found and wrong_http["found"] is False
     assert wrong_cli.stdout.splitlines() == wrong_api.report_lines()
 
@@ -149,16 +154,16 @@ def test_the_per_layer_report_is_the_same_through_every_front_end(tmp_path, http
     out = str(tmp_path / "out.png")
     assert _cli("watermark.py", src, out, *CLI_ARGS).returncode == 0
 
-    cli = _cli("extract_invisible.py", out, "--ss-key", KEY, "--layers")
-    api = wmapp.extract(out, ss_key=KEY, layers=True)
+    cli = _cli("extract_invisible.py", out, "--ss-seed", KEY, "--layers")
+    api = wmapp.extract(out, ss_seed=KEY, layers=True)
     with open(out, "rb") as fh:
         data = fh.read()
-    over_http = _http_extract(http, data, {"ss_key": KEY, "layers": True})
+    over_http = _http_extract(http, data, {"ss_seed": KEY, "layers": True})
     assert cli.returncode == 0, cli.stdout + cli.stderr
     assert cli.stdout.splitlines() == api.report_lines() == over_http["message"].split("\n")
     assert any("layer by layer" in ln for ln in api.report_lines())
 
-    quiet = _http_extract(http, data, {"ss_key": KEY})              # not asked for: text unchanged, data still there
+    quiet = _http_extract(http, data, {"ss_seed": KEY})              # not asked for: text unchanged, data still there
     assert "layer by layer" not in quiet["message"]
     assert quiet["layers"] == over_http["layers"] == [lr.to_dict() for lr in api.layers]
     assert [lr["layer"] for lr in quiet["layers"]] == ["lsb", "spread", "metadata", "c2pa"]
@@ -223,6 +228,6 @@ def test_stamping_an_id_gives_identical_pixels_and_the_same_read_back_everywhere
     assert api.exact_match is True and over_http["exact_match"] is True
 
     # What HTTP will not say: the key, the settings, or where the server keeps its ledger.
-    assert over_http["record"]["id"] == wm_id and "ss_key" not in over_http["record"] and "spec" not in over_http["record"]
+    assert over_http["record"]["id"] == wm_id and "ss_seed" not in over_http["record"] and "spec" not in over_http["record"]
     assert "ledger" not in over_http and str(tmp_path) not in json.dumps(over_http)
-    assert api.record["ss_key"] == KEY                          # ...which the owner, via the API, can still get
+    assert api.record["ss_seed"] == KEY                          # ...which the owner, via the API, can still get

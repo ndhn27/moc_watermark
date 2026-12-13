@@ -35,14 +35,14 @@ def test_creates_the_file_owner_only_with_a_schema_version(tmp_path):
     L.Ledger(path)
     assert path.exists()
     if os.name == "posix":
-        assert (path.stat().st_mode & 0o777) == 0o600           # it holds spread-spectrum keys
+        assert (path.stat().st_mode & 0o777) == 0o600           # it holds spread-spectrum seeds
     con = sqlite3.connect(path)
     assert con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "1"
 
 
 def test_reserve_writes_a_pending_row_and_complete_records_the_output_hash(tmp_path, src, out):
     led = L.Ledger(tmp_path / "l.sqlite3")
-    wm_id = _reserve(led, src, invisible_mode="spread", ss_key=4242, ss_alpha=12.0)
+    wm_id = _reserve(led, src, invisible_mode="spread", ss_seed=4242, ss_alpha=12.0)
     assert wmid.parse(wm_id) == wm_id
     rec = led.lookup(wm_id)
     assert rec["status"] == "pending" and rec["kind"] == "image" and rec["input_name"] == "in.png"
@@ -83,10 +83,10 @@ def test_fail_keeps_the_row_so_an_escaped_id_still_resolves(tmp_path, src):
 
 def test_spread_keys_are_distinct_newest_first_and_spread_only(tmp_path, src):
     led = L.Ledger(tmp_path / "l.sqlite3")
-    _reserve(led, src, invisible_mode="spread", ss_key=111)
+    _reserve(led, src, invisible_mode="spread", ss_seed=111)
     _reserve(led, src, invisible_mode="lsb")                       # no key
-    _reserve(led, src, invisible_mode="spread", ss_key=222)
-    _reserve(led, src, invisible_mode="spread", ss_key=222)        # a batch shares one key: listed once
+    _reserve(led, src, invisible_mode="spread", ss_seed=222)
+    _reserve(led, src, invisible_mode="spread", ss_seed=222)        # a batch shares one seed: listed once
     assert set(led.spread_keys()) == {111, 222} and len(led.spread_keys()) == 2
     assert led.count() == 4 and len(led.recent(2)) == 2
 
@@ -127,7 +127,7 @@ def test_the_environment_variable_overrides_the_default_path(monkeypatch, tmp_pa
 
 def test_public_view_drops_the_key_and_the_settings(tmp_path, src):
     led = L.Ledger(tmp_path / "l.sqlite3")
-    rec = led.lookup(_reserve(led, src, invisible_mode="spread", ss_key=999))
+    rec = led.lookup(_reserve(led, src, invisible_mode="spread", ss_seed=999))
     pub = L.public_view(rec)
     assert set(pub) == set(L.PUBLIC_FIELDS) and "ss_key" not in pub and "spec" not in pub
     assert L.public_view(None) is None

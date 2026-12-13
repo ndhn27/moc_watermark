@@ -46,7 +46,7 @@ def test_every_layer_that_can_carries_the_same_id_and_the_ledger_agrees(tmp_path
     assert wmid.parse(r.wm_id) == r.wm_id and r.id_layers == ["grid", "spread", "metadata"]
     assert Image.open(out).info[wmcore.metadata.PNG_ID_KEY] == r.wm_id
     rec = L.Ledger(led, create=False).lookup(r.wm_id)
-    assert rec["status"] == "done" and rec["layers"] == r.id_layers and rec["ss_key"] == r.ss_key
+    assert rec["status"] == "done" and rec["layers"] == r.id_layers and rec["ss_seed"] == r.ss_seed
     assert rec["output_sha256"] == L.file_sha256(out) and rec["input_name"] == "in.png"
     assert rec["spec"]["text"] == "@me" and rec["spec"]["seed"] == 3
     note = next(n for n in r.notes if n.code == "id_stamped")
@@ -131,6 +131,38 @@ def test_jpeg_output_carries_the_id_in_exif(tmp_path, led):
     assert "metadata" in r.id_layers and wmcore.metadata.read_wm_id_field(out) == r.wm_id
 
 
+def test_a_small_jpeg_with_an_id_and_lsb_warns_and_only_the_metadata_still_carries_it(tmp_path, led):
+    pytest.importorskip("piexif")
+    # 16x16 = 256 px: just over the 224 an LSB-carried 10-character ID needs (2 x (32 + 80)), so the embedder accepts
+    # it - and the JPEG save then wipes the LSB plane. The user is warned, and the EXIF field is what is left.
+    src = _image(tmp_path / "small.jpg", 16, 16)
+    r, out = _stamp(tmp_path, led, name="o.jpg", src=src, invisible=True, invisible_mode="lsb")
+    assert [n.code for n in r.notes if n.level == "warning"] == ["lsb_lossy_format"]
+    assert wmcore.invisible.extract_invisible(out) is None                      # the LSB copy really is gone
+    assert wmcore.metadata.read_wm_id_field(out) == r.wm_id                     # the metadata layer is unaffected
+    found = wmapp.extract(out, ledger=led)
+    assert found.wm_id == r.wm_id and found.scheme == "metadata"
+    # ... and the record says so: a layer the encoder wiped is not listed as carrying the ID, in the result, the
+    # ledger or the "carried by" note.
+    assert r.id_layers == ["metadata"]
+    assert L.Ledger(led, create=False).lookup(r.wm_id)["layers"] == ["metadata"]
+    (stamped,) = [n for n in r.notes if n.code == "id_stamped"]
+    assert stamped.data["layers"] == ["metadata"] and "(carried by: metadata)" in stamped.message
+
+
+@pytest.mark.parametrize("name, layers", [
+    ("o.png", ["lsb", "metadata"]),     # lossless: the LSB mark is kept, and it is a layer
+    ("o.webp", []),                     # lossy and no metadata layer for WebP: the ID is in the ledger only
+], ids=["png", "webp"])
+def test_the_lsb_layer_is_listed_exactly_when_the_output_format_keeps_it(tmp_path, led, name, layers):
+    r, out = _stamp(tmp_path, led, name=name, invisible=True, invisible_mode="lsb")
+    assert r.id_layers == layers and L.Ledger(led, create=False).lookup(r.wm_id)["layers"] == layers
+    assert (wmcore.invisible.extract_invisible(out) == r.wm_id.replace("-", "")) == ("lsb" in layers)
+    (stamped,) = [n for n in r.notes if n.code == "id_stamped"]
+    if not layers:
+        assert "carried by: no layer of this file" in stamped.message
+
+
 def test_webp_output_gets_no_metadata_layer_and_the_record_says_so(tmp_path, led):
     r, out = _stamp(tmp_path, led, name="o.webp", invisible=True, invisible_mode="spread")
     assert "metadata" not in r.id_layers and "spread" in r.id_layers
@@ -161,7 +193,7 @@ def test_a_batch_gives_every_file_its_own_id_and_shares_one_key(tmp_path, led):
                                                     invisible_mode="spread"), workers=2)
     assert res.ok and len({r.wm_id for r in res.results}) == 3
     ledger = L.Ledger(led, create=False)
-    assert ledger.count() == 3 and ledger.spread_keys() == [res.ss_key]
+    assert ledger.count() == 3 and ledger.spread_keys() == [res.ss_seed]
     for r in res.results:
         rec = ledger.lookup(r.wm_id)
         assert rec["status"] == "done" and rec["output_name"] == os.path.basename(r.output)
@@ -208,47 +240,48 @@ def test_extract_needs_no_key_when_the_ledger_has_it(tmp_path, led):
     assert res.record["id"] == r.wm_id and res.exact_match is True and res.keys_available == 1
     lines = res.report_lines()
     assert lines[0] == f"Watermark ID: {wmid.display(r.wm_id)}" and any("byte-identical" in ln for ln in lines)
-    assert not any(str(r.ss_key) in ln for ln in lines)
-    assert res.to_dict()["record"]["ss_key"] == r.ss_key and "ss_key" not in res.to_dict(public=True)["record"]
+    assert not any(str(r.ss_seed) in ln for ln in lines)
+    assert res.to_dict()["record"]["ss_seed"] == r.ss_seed and "ss_seed" not in res.to_dict(public=True)["record"]
 
 
 def test_a_heavily_recompressed_copy_is_found_by_the_id_aware_decoder(tmp_path, led):
-    # JPEG q=20 is below the q>=50 the README promises. Through the full pipeline (grid on, spread mark carrying
-    # the ID) the header-hunting decoder finds nothing in this file - the mark is there, no single repeat of
-    # its 32-bit header is intact - while the ID decoder (fixed period, check-verified) reads it.
-    # bench/results/P2-NOTES.md has the measurement; this pins the behaviour end to end.
-    # ss_key and ID are pinned: both are random per stamp, and the ID decoder is not universal at q20 (9 of 10
-    # keys tried when this was written), so an unpinned test would fail one run in ten. This pair: text decoder
-    # reads nothing, ID decoder reads the ID.
-    r, out = _stamp(tmp_path, led, invisible=True, invisible_mode="spread", ss_key=20260921, id_value="WR5TT382BJ")
-    copy = str(tmp_path / "q20.jpg")
-    Image.open(out).convert("RGB").save(copy, quality=20)
+    # JPEG q=30 is below the q>=50 the README promises. Through the full pipeline (grid on, spread mark carrying
+    # the ID) the ID decoder (fixed period, check-verified) reads it from a copy this recompressed.
+    # bench/results/P2-NOTES.md has the measurement of the header-hunting decoder against the ID decoder; this pins
+    # the end-to-end behaviour. It used to be q=20; the per-block strength map (spread.py, bench/results/
+    # VISIBILITY-NOTES.md) writes about half the energy into smooth blocks, which is what makes the mark
+    # invisible there and is also why q=20 is no longer inside what this pair reads (q=25 and above are).
+    # ss_seed and ID are pinned: both are random per stamp, and the ID decoder is not universal this far below
+    # q50, so an unpinned test would fail now and then.
+    r, out = _stamp(tmp_path, led, invisible=True, invisible_mode="spread", ss_seed=20260921, id_value="WR5TT382BJ")
+    copy = str(tmp_path / "q30.jpg")
+    Image.open(out).convert("RGB").save(copy, quality=30)
     res = wmapp.extract(copy, ledger=led)
     assert res.found and res.scheme == "spread" and res.wm_id == r.wm_id
-    assert res.record and res.record["ss_key"] == r.ss_key and res.exact_match is False
+    assert res.record and res.record["ss_seed"] == r.ss_seed and res.exact_match is False
 
 
 @pytest.mark.parametrize("scale", [0.75, 1.25])
 def test_a_resized_copy_is_found_by_the_id_aware_resize_search(tmp_path, led, scale):
     # bench image pink-320x240 seed 8, stamped through the full pipeline (grid on): with --rescale, the resize
     # search that hunts for a 32-bit header finds nothing at either scale (bench/results/P2-NOTES.md, "Inside
-    # --rescale"), while the ID-aware search reads the ID - both via the ledger's keys and via a given --ss-key.
+    # --rescale"), while the ID-aware search reads the ID - both via the ledger's keys and via a given --ss-seed.
     src = str(tmp_path / "in.png")
     C.load_source(dict(kind="pink", w=320, h=240, seed=8)).convert("RGB").save(src)
     out = str(tmp_path / "out.png")
-    # ss_key and ID pinned (both are random per stamp; this pair is one where the text decoder's search misses at
+    # ss_seed and ID pinned (both are random per stamp; this pair is one where the text decoder's search misses at
     # both scales and the ID-aware one reads - with another key the ID search can miss too, 1 in 2 tried).
     r = wmapp.watermark(src, out, stamp_id=True, ledger=led, text="@me", seed=3, invisible=True,
-                        invisible_mode="spread", ss_key=20260922, id_value="V2ACCRPDPV")
+                        invisible_mode="spread", ss_seed=20260922, id_value="V2ACCRPDPV")
     copy = str(tmp_path / "resized.png")
     Image.open(out).convert("RGB").resize((round(320 * scale), round(240 * scale)), Image.BICUBIC).save(copy)
 
     via_ledger = wmapp.extract(copy, ledger=led, rescale=True)
     assert via_ledger.found and via_ledger.wm_id == r.wm_id
     assert via_ledger.rescaled_by == pytest.approx(1 / scale, rel=0.03)
-    assert via_ledger.record and via_ledger.record["ss_key"] == r.ss_key
+    assert via_ledger.record and via_ledger.record["ss_seed"] == r.ss_seed
 
-    via_key = wmapp.extract(copy, mode="spread", ss_key=r.ss_key, rescale=True)
+    via_key = wmapp.extract(copy, mode="spread", ss_seed=r.ss_seed, rescale=True)
     assert via_key.found and via_key.text == r.wm_id
 
 
@@ -274,15 +307,15 @@ def test_a_resized_copy_needs_rescale_and_the_ledger_key_is_used_for_it(tmp_path
 def test_the_right_key_is_found_among_several_runs(tmp_path, led):
     src = _image(tmp_path / "in.png")
     runs = [wmapp.watermark(src, str(tmp_path / f"o{i}.png"), text="@me", seed=i, stamp_id=True, ledger=led,
-                            invisible=True, invisible_mode="spread", ss_key=1000 + i) for i in range(4)]
+                            invisible=True, invisible_mode="spread", ss_seed=1000 + i) for i in range(4)]
     for i in (0, 2, 3):
         res = wmapp.extract(str(tmp_path / f"o{i}.png"), ledger=led)
-        assert res.wm_id == runs[i].wm_id and res.record["ss_key"] == 1000 + i and res.keys_available == 4
+        assert res.wm_id == runs[i].wm_id and res.record["ss_seed"] == 1000 + i and res.keys_available == 4
 
 
 def test_an_explicit_key_beats_the_ledger_keys(tmp_path, led):
-    r, out = _stamp(tmp_path, led, invisible=True, invisible_mode="spread", ss_key=555)
-    res = wmapp.extract(out, ledger=led, ss_key=555)
+    r, out = _stamp(tmp_path, led, invisible=True, invisible_mode="spread", ss_seed=555)
+    res = wmapp.extract(out, ledger=led, ss_seed=555)
     assert res.wm_id == r.wm_id and res.keys_available == 0                       # the ledger only did the lookup
 
 
@@ -292,8 +325,8 @@ def test_no_ledger_no_key_no_luck_and_the_hint_says_what_to_do(tmp_path, led):
     Image.open(out).save(stripped)                                               # same pixels, metadata gone
     assert wmcore.metadata.PNG_ID_KEY not in Image.open(stripped).info
     res = wmapp.extract(stripped, use_ledger=False)
-    assert not res.found and "pass --ss-key" in res.report_lines()[0]
-    res = wmapp.extract(stripped, use_ledger=False, ss_key=r.ss_key)
+    assert not res.found and "pass --ss-seed" in res.report_lines()[0]
+    res = wmapp.extract(stripped, use_ledger=False, ss_seed=r.ss_seed)
     assert res.wm_id == r.wm_id and res.record is None and res.ledger_path is None
     assert wmapp.extract(out, use_ledger=False).scheme == "metadata"              # ...and with metadata intact it is found there
 
@@ -301,7 +334,7 @@ def test_no_ledger_no_key_no_luck_and_the_hint_says_what_to_do(tmp_path, led):
 def test_an_id_the_ledger_has_never_heard_of_is_still_reported(tmp_path, led):
     r, out = _stamp(tmp_path, led, invisible=True, invisible_mode="spread")
     other = L.Ledger(str(tmp_path / "other.sqlite3"))
-    res = wmapp.extract(out, ledger=str(tmp_path / "other.sqlite3"), ss_key=r.ss_key)
+    res = wmapp.extract(out, ledger=str(tmp_path / "other.sqlite3"), ss_seed=r.ss_seed)
     assert res.wm_id == r.wm_id and res.record is None and res.exact_match is None
     assert any("not in the ledger" in ln for ln in res.report_lines())
     assert other.count() == 0
@@ -323,7 +356,7 @@ def test_an_explicit_ledger_that_does_not_exist_is_an_error_not_a_miss(tmp_path)
 
 
 def test_spread_mode_without_any_key_source_still_asks_for_one(tmp_path):
-    with pytest.raises(SpecError, match="requires --ss-key"):
+    with pytest.raises(SpecError, match="requires --ss-seed"):
         wmapp.extract(_image(tmp_path / "p.png"), mode="spread")
 
 

@@ -1,9 +1,9 @@
 import os
 import sys
 
-# wmcore.py etc. live in cli/ and import each other with plain top-level
-# imports (`import wmcore`), not package-relative ones - see wmcore.py's
-# module docstring for why (multiprocessing picklability). Tests need the
+# wmcore/, wmapp/ and the scripts live in cli/ and import each other as top-level
+# modules (`import wmcore`), not as part of a larger package - see the docstring of
+# wmcore/__init__.py for why (multiprocessing picklability). Tests need the
 # same sys.path setup a `python3 cli/watermark.py ...` invocation gets for
 # free (Python adds the script's own directory to sys.path).
 CLI_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cli"))

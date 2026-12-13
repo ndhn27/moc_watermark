@@ -1,7 +1,7 @@
 """Notes: what used to be print() calls scattered through the pipeline.
 
 The CLI always told the user things mid-run - "ffmpeg not found", "a random
---ss-key was generated, SAVE THIS", "--invisible is image-only; ignored for
+--ss-seed was generated, SAVE THIS", "--invisible is image-only; ignored for
 x.mp4". A library must not print, and a web client can't read a server's
 stdout, so those messages are now data: each is a Note (level, a stable
 `code` to branch on, the human-readable `message`, and any structured `data`).
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 @dataclass(frozen=True)
 class Note:
     level: str                     # "info" | "warning"
-    code: str                      # stable identifier, e.g. "ss_key_generated"
+    code: str                      # stable identifier, e.g. "ss_seed_generated"
     message: str                   # human-readable (worded for the CLI, which it originated in)
     data: dict = field(default_factory=dict)
 

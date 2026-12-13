@@ -115,7 +115,7 @@ def test_layers_option_is_in_the_public_dict_and_message(tmp_path, led):
     assert [lr["layer"] for lr in d["layers"]] == LAYERS
     assert d["layers_disagree"] is False
     assert "layer by layer" in d["message"]
-    assert led not in json.dumps(d) and str(r.ss_key) not in json.dumps(d["layers"])   # nothing server-side leaks
+    assert led not in json.dumps(d) and str(r.ss_seed) not in json.dumps(d["layers"])   # nothing server-side leaks
 
 
 # --- modes, missing keys, missing packages ---------------------------------------------------
@@ -132,7 +132,7 @@ def test_a_layer_that_was_not_checked_says_why(tmp_path, led):
 
     no_key = wmapp.extract(out, use_ledger=False)                 # no key, no ledger: spread can't be tried
     got = _by_layer(no_key)
-    assert got["spread"].status == "skipped" and "--ss-key" in got["spread"].note
+    assert got["spread"].status == "skipped" and "--ss-seed" in got["spread"].note
     assert got["metadata"].status == "found" and no_key.scheme == "metadata"
 
 
@@ -145,7 +145,7 @@ def test_missing_c2pa_support_is_a_skipped_layer_not_a_miss(tmp_path, led, monke
 
 def test_a_search_that_ran_out_of_time_is_inconclusive_not_none(tmp_path, led):
     plain = _image(tmp_path / "plain.png")
-    res = wmapp.extract(plain, use_ledger=False, ss_key=12345, rescale=True, rescale_budget_seconds=0)
+    res = wmapp.extract(plain, use_ledger=False, ss_seed=12345, rescale=True, rescale_budget_seconds=0)
     spread = _by_layer(res)["spread"]
     assert res.budget_exhausted and spread.status == "inconclusive"
     assert "not a confirmed absence" in spread.describe()
@@ -231,7 +231,7 @@ def test_a_video_reports_its_two_possible_layers_and_says_why_the_others_do_not_
     out = str(tmp_path / "out.mp4")
     r = wmapp.watermark(src, out, text="@niny", stamp_id=True, invisible=True, invisible_mode="spread",
                         jitter_refresh_seconds=1.0, workers=2)
-    res = wmapp.extract(out, ss_key=r.ss_key, jitter_refresh_seconds=1.0, use_ledger=False)
+    res = wmapp.extract(out, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0, use_ledger=False)
     got = _by_layer(res)
     assert [lr.layer for lr in res.layers] == LAYERS
     assert got["lsb"].status == "skipped" and "re-encoding" in got["lsb"].note
@@ -240,7 +240,7 @@ def test_a_video_reports_its_two_possible_layers_and_says_why_the_others_do_not_
     assert got["c2pa"].status in ("none", "skipped")
     assert res.scheme == "spread" and res.video_scan is not None   # headline and frame breakdown unchanged
 
-    unmarked = wmapp.extract(src, ss_key=r.ss_key, jitter_refresh_seconds=1.0, use_ledger=False)   # never stamped
+    unmarked = wmapp.extract(src, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0, use_ledger=False)   # never stamped
     spread = _by_layer(unmarked)["spread"]
     assert not unmarked.found and spread.status == "none" and "0/24" in spread.note
 

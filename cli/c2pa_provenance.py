@@ -71,6 +71,7 @@ import datetime
 import json
 import mimetypes
 import os
+import tempfile
 from pathlib import Path
 
 try:
@@ -213,17 +214,30 @@ def _generate_dev_cert(cert_path, key_path):
         leaf_cert.public_bytes(serialization.Encoding.PEM)
         + ca_cert.public_bytes(serialization.Encoding.PEM)
     )
-    key_path.write_bytes(
-        leaf_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-    )
+    _write_private(key_path, leaf_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ))
+
+
+def _write_private(path, data):
+    """Write `data` to `path` so that it is NEVER readable by anyone else, not even for a moment: a temporary file is made
+    owner-only (mkstemp creates it 0600, atomically) next to `path`, filled, and renamed into place. Writing the key with
+    the default mode and chmod-ing it afterwards (what this used to do) left a window in which another user could read
+    a private key; this also means nobody ever sees a half-written key. (Windows ignores unix modes: a best effort there.)"""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        os.chmod(key_path, 0o600)  # best-effort; irrelevant on filesystems that ignore unix perms
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def get_or_create_dev_cert(cert_dir=None):

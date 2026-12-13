@@ -55,20 +55,25 @@ unpredictable amount of time on a hostile or unusually large/noisy input:
   calibrate one against. Treat 0.3-0.5 as "accepted, but marginal - a
   human might want to double check" and 0.8+ as "about as sure as this
   tool gets", not as percent-correct figures.
-- PERFORMANCE BUDGET. `max_seconds` bounds wall-clock time spent on the
-  search proper (not the cheap unresized-image fast path, which runs
-  regardless). It is checked between discrete units of work - before each
-  sweep tier, before each candidate's refine+validate pass, before each
-  width tried during validation, and periodically inside the coarse sweep
-  itself - not preemptively, so a single expensive unit (a full-image
-  decode attempt on a very large image) can overshoot it somewhat. Hitting
-  the budget only ever makes the search stop looking sooner; it never
-  relaxes the accept/reject gate, so a budget that's too tight can turn a
-  real mark into a false "not found" but can never manufacture a false
-  positive. `budget_exhausted=True` on the returned RescaleMatch is how a
-  caller tells "genuinely not found, whole space covered" apart from
-  "ran out of time, inconclusive". Pass `max_seconds=None` for the old
-  unbounded behavior.
+- PERFORMANCE BUDGET. `max_seconds` bounds the work spent on the search
+  proper (not the cheap unresized-image fast path, which runs regardless
+  of the budget - only its cost is charged to it), in REFERENCE seconds:
+  every unit of work is charged a fixed cost from the model in budget.py
+  (one sweep evaluation, one refinement evaluation, one full-image decode
+  at a trial width), not the time it actually took, so the same image, key
+  and budget always do the same work and end the same way on any machine.
+  (It used to be a wall-clock deadline, which made the outcome depend on
+  the CPU: "found" on a fast machine, "inconclusive" on a slow one.) It is
+  checked before each sweep evaluation, each refinement stage, each
+  candidate and each width tried during validation. Hitting the budget
+  only ever makes the search stop looking sooner; it never relaxes the
+  accept/reject gate, so a budget that's too tight can turn a real mark
+  into a false "not found" but can never manufacture a false positive.
+  `budget_exhausted=True` on the returned RescaleMatch is how a caller
+  tells "genuinely not found, whole space covered" apart from "ran out of
+  budget, inconclusive". Pass `max_seconds=None` for unbounded; a
+  `budget.Budget` may be passed instead of a number, to share one budget
+  between several searches (and to read `.spent` afterwards).
 
 Limits, deliberately not hidden: only a uniform, non-cropping resize is
 searched for (no aspect-ratio changes, no crop), and very heavy
@@ -77,13 +82,13 @@ energy that no search finds the mark.
 """
 
 import math
-import time
 from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
 
 from . import spread
+from .budget import as_budget, cost_decode, cost_rescale_patch
 
 SS_RESCALE_RANGE = (0.5, 2.0)
 # (patch px, log step of the sweep, min robust z of a peak, require_full_coverage).
@@ -110,18 +115,12 @@ _SS_SWEEP_TIERS = ((160, 0.003, 3.5, False), (320, 0.0015, 4.5, False), (640, 0.
 # i.e. only on images already large enough to afford it.
 _SS_REFINE_STAGES = ((320, 0.006, 25), (640, 0.0025, 17), (960, 0.001, 13))
 
-# Default wall-clock budget (seconds) for the search itself - generous
-# enough for the documented "a few seconds per image, more when nothing is
-# found" cost on the two original tiers, with headroom for the third tier
-# added in v2. Pass max_seconds=None to disable and search exhaustively.
+# Default budget for the search itself, in reference seconds (budget.py:
+# about one real second on the machine the cost model was calibrated on) -
+# generous enough for the documented "a few seconds per image, more when
+# nothing is found" cost on the two original tiers, with headroom for the
+# third tier added in v2. Pass max_seconds=None to search exhaustively.
 DEFAULT_RESCALE_BUDGET_SECONDS = 20.0
-
-# How many coarse-sweep evaluations run between deadline checks. Each single
-# evaluation is cheap (a small-patch warp + DCT), so checking every one would
-# waste time on time.monotonic() calls; checking too rarely risks overshooting
-# a tight budget by a noticeable amount. This is a compromise, not a precise
-# tuning.
-_BUDGET_CHECK_STRIDE = 40
 
 
 class RescaleMatch(NamedTuple):
@@ -141,10 +140,6 @@ class RescaleMatch(NamedTuple):
 
 def _no_match(budget_exhausted=False):
     return RescaleMatch(None, None, 0.0, 0, 0, budget_exhausted)
-
-
-def _deadline_hit(deadline):
-    return deadline is not None and time.monotonic() > deadline
 
 
 def _repeats_at(num_correlations, payload_text):
@@ -214,15 +209,25 @@ def _ss_patch_bimodality(y32, f, pn, patch):
     return float(np.mean(np.abs(c)) / (np.std(c) + 1e-9))
 
 
-def _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates, deadline=None,
+def _evaluate_patch(y32, f, pn, patch, budget):
+    """_ss_patch_bimodality, charged to `budget` when it actually ran (None = no valid window = no cost)."""
+    value = _ss_patch_bimodality(y32, f, pn, patch)
+    if value is not None:
+        budget.charge(cost_rescale_patch(patch))
+    return value
+
+
+def _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates, budget=None,
                     require_full_coverage=False):
-    """Coarse sweep of decode-scale factors; returns (peaks, hit_deadline).
+    """Coarse sweep of decode-scale factors; returns (peaks, hit_budget).
     `peaks` is a list of (scale, z) for the strongest well-separated peaks
     whose robust z-score (against the sweep's own median / MAD) is at least
-    `min_z`, best first. `hit_deadline` is True if the sweep was cut short
-    by `deadline` (in which case the z-scoring below still runs, just over
-    fewer samples - fewer samples means a noisier background estimate, so a
-    deadline-truncated sweep is more conservative, not less).
+    `min_z`, best first. `hit_budget` is True if the sweep was cut short
+    because `budget` (a budget.Budget; None = unlimited) ran out - in which
+    case the z-scoring below still runs, just over fewer samples - fewer
+    samples means a noisier background estimate, so a truncated sweep is
+    more conservative, not less. Each evaluation is charged to the budget
+    after it ran (a factor with no valid source window costs nothing).
 
     `require_full_coverage`: if True, do nothing at all (return ([], False)
     immediately, at essentially zero cost) unless the image is big enough
@@ -236,17 +241,18 @@ def _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates
         if math.ceil(patch / lo) + 4 > min(h, w):
             return [], False
     fs_full = np.exp(np.arange(math.log(lo), math.log(hi) + log_step, log_step))
+    budget = as_budget(budget)
     stats = []
-    hit_deadline = False
-    for i, f in enumerate(fs_full):
-        if deadline is not None and i % _BUDGET_CHECK_STRIDE == 0 and _deadline_hit(deadline):
-            hit_deadline = True
+    hit_budget = False
+    for f in fs_full:
+        if budget.exhausted():
+            hit_budget = True
             break
-        stats.append(_ss_patch_bimodality(y32, f, pn, patch))
+        stats.append(_evaluate_patch(y32, f, pn, patch, budget))
     fs = fs_full[: len(stats)]
     keep = np.array([v is not None for v in stats])
     if keep.sum() < 8:
-        return [], hit_deadline
+        return [], hit_budget
     fs = fs[keep]
     st = np.array([v for v in stats if v is not None])
     bg = np.median(st)
@@ -257,19 +263,20 @@ def _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates
             break
         if all(abs(int(i) - j) > 4 for j in peaks):
             peaks.append(int(i))
-    return [(float(fs[i]), float(z[i])) for i in peaks], hit_deadline
+    return [(float(fs[i]), float(z[i])) for i in peaks], hit_budget
 
 
-def _ss_refine_scale(y32, pn, f0, deadline=None):
+def _ss_refine_scale(y32, pn, f0, budget=None):
+    budget = as_budget(budget)
     h, w = y32.shape
     f = f0
     for patch, half_span, steps in _SS_REFINE_STAGES:
-        if _deadline_hit(deadline):
+        if budget.exhausted():
             break
         if math.ceil(patch / f) + 4 > min(h, w):
             continue
         grid = f * np.exp(np.linspace(-half_span, half_span, steps))
-        vals = [_ss_patch_bimodality(y32, g, pn, patch) for g in grid]
+        vals = [_evaluate_patch(y32, g, pn, patch, budget) for g in grid]
         vals = [-1.0 if v is None else v for v in vals]
         f = float(grid[int(np.argmax(vals))])
     return f
@@ -290,58 +297,68 @@ def find_spread_spectrum_payload_rescaled(rgb_image, key, scale_range=SS_RESCALE
     that recovered the payload (1.0 = decoded as-is; 1.3333 = the image had
     been shrunk to 75% and was scaled back up). On failure, `text`/`factor`
     are None - check `budget_exhausted` to tell "searched everything, no
-    mark" apart from "ran out of time before finishing".
+    mark" apart from "ran out of budget before finishing".
 
     `max_seconds` (default DEFAULT_RESCALE_BUDGET_SECONDS) bounds the
-    search; pass None to search exhaustively regardless of how long it
-    takes. It never affects the plain unresized-image fast path below.
+    search, in reference seconds of a fixed cost model rather than clock
+    time (see budget.py and the module docstring); pass None to search
+    exhaustively regardless of how long it takes, or a budget.Budget to
+    share one budget between searches. It never affects the plain
+    unresized-image fast path below.
 
     `decoder(corrs) -> text | None` is what reads a payload out of the block
     correlations, both on the unresized image and at every candidate width
     the search tries (default: the text decoder, spread.find_spread_spectrum_
     payload with `max_length`). It changes only that reading - the coarse
     sweep that proposes candidate scales, the two-agreeing-widths rule and
-    the deadline are the same for every decoder. Pass
+    the budget are the same for every decoder. Pass
     spread.find_spread_spectrum_id to read watermark IDs.
     """
+    plain_decoder = decoder
     if decoder is None:
-        def decoder(corrs):
+        # The soft length-header stage (spread._soft_header_candidates) is for the image as it is: it reads what the
+        # hard bootstrap misses on an unresized copy. The search below calls the decoder at dozens of trial widths,
+        # where it would only add time and chance matches, so there the decoder stays the hard bootstrap alone.
+        def plain_decoder(corrs):
             return spread.find_spread_spectrum_payload(corrs, max_length=max_length)
-    deadline = None if max_seconds is None else time.monotonic() + max_seconds
 
-    rgb = np.asarray(rgb_image.convert("RGB") if hasattr(rgb_image, "convert") else rgb_image, dtype=np.float64)
-    y, _, _ = spread._rgb_to_y(rgb)
-    h, w = y.shape
+        def decoder(corrs):
+            return spread.find_spread_spectrum_payload(corrs, max_length=max_length, soft_header=False)
+    budget = as_budget(max_seconds)
+
+    picture = spread._as_picture(rgb_image)               # stays 8-bit: the luma planes below are made from it
+    h, w = picture.shape[:2]
 
     # Unresized images keep the plain decoder's behavior exactly - this only
     # adds a fallback. As of the printable check inside find_spread_spectrum_
     # payload() itself (spread.py), "the plain decoder's behavior" now
     # includes that filter too; no extra *corroboration* rule is added here.
-    corrs0 = spread._ss_correlations_from_luma(y, key)
-    text = decoder(corrs0)
+    corrs0 = spread._ss_correlations_from_coeffs(spread._band_coefficients(picture), key)
+    budget.charge(cost_decode(h * w))                   # (charged, never checked: this path runs whatever the budget)
+    text = plain_decoder(corrs0)
     if text is not None:
         repeats = _repeats_at(len(corrs0), text)
         return RescaleMatch(text, 1.0, _plain_decode_confidence(repeats), repeats, 1, False)
 
-    y32 = y.astype(np.float32)
+    y32 = spread._luma_plane(picture, np.float32)       # only now, when the plain decode found nothing
     pn = spread._ss_pn_vector(key, len(spread.SS_COEFF_POSITIONS))
     tried = []  # refined scale estimates already decoded, to skip repeats across tiers
     budget_exhausted = False
 
     for patch, log_step, min_z, require_full_coverage in _SS_SWEEP_TIERS:
-        if _deadline_hit(deadline):
+        if budget.exhausted():
             budget_exhausted = True
             break
 
-        peaks, hit = _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates, deadline,
+        peaks, hit = _ss_sweep_peaks(y32, pn, scale_range, patch, log_step, min_z, max_candidates, budget,
                                      require_full_coverage)
         budget_exhausted = budget_exhausted or hit
 
         for f0, z in peaks:
-            if _deadline_hit(deadline):
+            if budget.exhausted():
                 budget_exhausted = True
                 break
-            f1 = _ss_refine_scale(y32, pn, f0, deadline)
+            f1 = _ss_refine_scale(y32, pn, f0, budget)
             if any(abs(f1 / t - 1.0) < 0.003 for t in tried):
                 continue
             tried.append(f1)
@@ -353,12 +370,13 @@ def find_spread_spectrum_payload_rescaled(rgb_image, key, scale_range=SS_RESCALE
                             key=lambda tw: abs(tw - w_est))
             votes = {}
             for tw in widths:
-                if _deadline_hit(deadline):
+                if budget.exhausted():
                     budget_exhausted = True
                     break
                 th = int(round(h * tw / w))
                 if tw < spread.SS_BLOCK or th < spread.SS_BLOCK:
                     continue
+                budget.charge(cost_decode(tw * th))
                 interp = cv2.INTER_AREA if tw < w else cv2.INTER_LANCZOS4
                 resized = cv2.resize(y32, (tw, th), interpolation=interp).astype(np.float64)
                 corrs = spread._ss_correlations_from_luma(resized, key)

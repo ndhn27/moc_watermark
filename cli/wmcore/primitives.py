@@ -3,6 +3,7 @@ submodules: font loading, path/extension constants, seed derivation, and
 payload bit-packing.
 """
 
+import hashlib
 import os
 import zlib
 
@@ -26,6 +27,14 @@ OPAQUE_ONLY_EXTS = (".jpg", ".jpeg", ".bmp")
 
 # White, the same fill the web page paints behind the picture before it exports a JPEG (web/index.html, redrawFor).
 FLATTEN_BACKGROUND = (255, 255, 255)
+
+class PayloadError(ValueError):
+    """An embedder (embed_invisible, embed_spread_spectrum) refuses to write a payload this image or text can't
+    carry: the image is too small for it, or an LSB text has a character the reader would never return. A
+    ValueError subclass, so code that caught the plain ValueError these used to raise keeps working; the
+    application layer (wmapp.pipeline) turns it into a SpecError, which front-ends map to a 4xx / usage error.
+    Deliberately narrow: only the refusals above, never a ValueError that numpy or Pillow raise from a bug."""
+
 
 _font_fallback_warned = False
 
@@ -66,12 +75,37 @@ def derive_seed(base_seed, key):
     an identical, averageable one. Returns None unchanged when base_seed is
     None.
 
-    Uses crc32 rather than the built-in hash(): Python salts string hashing
-    per-process by default, which would break run-to-run reproducibility.
+    The result is 48 bits of SHA-256 over (base_seed, key): collisions are not a
+    concern at any realistic batch size (a million files: about 2e-3 chance of
+    one pair), and different base seeds give unrelated families. (It used to be
+    `base_seed + crc32(key) % 100000`: 1000 files in one batch had about a 99%
+    chance of at least one pair sharing a seed, and base seeds 7 and 8 produced
+    overlapping families.) A hash and not the built-in hash(): Python salts
+    string hashing per process, which would break run-to-run reproducibility.
+
+    This is for the VISIBLE grid's jitter (batch files, video segments, the
+    adaptive infill). The hidden-mark key of a video segment is not derived
+    with it: see derive_segment_key().
     """
     if base_seed is None:
         return None
-    return base_seed + (zlib.crc32(str(key).encode("utf-8")) % 100000)
+    digest = hashlib.sha256(f"derive_seed/v2\x00{int(base_seed)}\x00{key}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:6], "big")
+
+
+def derive_segment_key(ss_seed, segment_index):
+    """The spread-spectrum key of one video segment when the jitter refreshes (`frames_per_segment`): the base key
+    plus a crc32-based offset.
+
+    FROZEN. The embedder and every later decoder of that video recompute this from the base key stored in the ledger, so
+    changing it would make every video already stamped this way unreadable. It is weaker than derive_seed()
+    (100000 offsets: segments of a long video, or different base keys, can share a key) but a shared key between two
+    segments of one video costs nothing: each segment is decoded on its own. A new derivation needs a format version
+    recorded next to the key; until then this one stays. Pinned by tests/test_seed_derivation.py.
+    """
+    if ss_seed is None:
+        return None
+    return ss_seed + (zlib.crc32(str(segment_index).encode("utf-8")) % 100000)
 
 
 def text_to_bits(text):

@@ -13,6 +13,12 @@ class SpecError(WmAppError, ValueError):
     caught the ValueError the old apply_watermark() raised keeps working."""
 
 
+class LedgerFileError(SpecError):
+    """The ledger FILE cannot be created, opened or read (permissions, a full disk, not a SQLite file, a newer schema).
+    A SpecError for every existing caller (same message, same exit code); the HTTP adapter tells it apart because its
+    message names a path on the SERVER, which a client has no business seeing."""
+
+
 class UnavailableError(WmAppError, RuntimeError):
     """A requested feature needs an optional dependency that isn't installed
     (C2PA signing without c2pa-python / cryptography)."""

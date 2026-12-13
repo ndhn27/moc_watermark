@@ -9,10 +9,10 @@ watermark.py --invisible, in either of its two modes:
     destroys it. See extract_invisible() / _find_payload() below.
 
   --invisible-mode spread: a block-DCT spread-spectrum payload (see the
-    module comment above embed_spread_spectrum() in wmcore.py for the full
-    design rationale). Survives ordinary JPEG recompression and a
-    block-aligned crop, at the cost of requiring the same `--ss-key` that
-    was used to embed it. See extract_spread_spectrum() below.
+    module docstring of wmcore/spread.py for the full design rationale). Survives ordinary JPEG recompression and a
+    block-aligned crop. Read it with the `--ss-seed` used to embed it (or
+    a --id ledger that recorded it) - but the seed is not a secret: a
+    different one can still read the mark. See extract_spread_spectrum().
 
 wmcore.embed_invisible() tiles (header + payload) bits repeatedly across
 the *entire* flattened R-channel, back-to-back, specifically so a copy
@@ -22,12 +22,12 @@ offset in the flattened bit-stream for a plausible header, not just
 offset 0 (the top-left corner), so a repeat elsewhere in the image is
 still found even when the first copy is gone. See _find_payload() below.
 embed_spread_spectrum() tiles the same way across the image's 8x8 block
-grid instead of across pixels; find_spread_spectrum_payload() in wmcore.py
+grid instead of across pixels; find_spread_spectrum_payload() in wmcore/spread.py
 does the analogous scan over blocks.
 
 A file stamped with `watermark.py --id` carries a short watermark ID instead of
-text. Run with no key: the ID is looked up in the ledger (~/.watermark-tool/
-ledger.sqlite3, or --ledger), its recorded spread-spectrum keys are tried, and
+text. Run with no seed: the ID is looked up in the ledger (~/.watermark-tool/
+ledger.sqlite3, or --ledger), its recorded spread-spectrum seeds are tried, and
 the report says which file/run the ID belongs to and whether this file is
 byte-identical to what was stamped. Metadata and a C2PA manifest are checked
 for the ID too when the pixel layers yield nothing.
@@ -35,8 +35,8 @@ for the ID too when the pixel layers yield nothing.
 Usage:
     python3 extract_invisible.py suspect.jpg                 # ID stamped with --id: ID + ledger record
     python3 extract_invisible.py watermarked.png
-    python3 extract_invisible.py watermarked.jpg --mode spread --ss-key 20260918
-    python3 extract_invisible.py resized.jpg --mode spread --ss-key 20260918 --rescale
+    python3 extract_invisible.py watermarked.jpg --mode spread --ss-seed 20260918
+    python3 extract_invisible.py resized.jpg --mode spread --ss-seed 20260918 --rescale
 """
 
 import argparse

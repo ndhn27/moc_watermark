@@ -121,7 +121,7 @@ def test_local_options_are_refused_when_asked_and_allowed_otherwise():
 
 
 def test_spec_round_trips_through_a_dict():
-    spec = wmapp.WatermarkSpec(text="@me", blend="overlay", seed=9, invisible=True, invisible_mode="spread", ss_key=5)
+    spec = wmapp.WatermarkSpec(text="@me", blend="overlay", seed=9, invisible=True, invisible_mode="spread", ss_seed=5)
     assert wmapp.WatermarkSpec.from_mapping(spec.to_dict()) == spec
 
 
@@ -139,14 +139,14 @@ def test_mutating_after_construction_is_revalidated_by_replace():
 # prepare(): decisions made once per run
 # ---------------------------------------------------------------------------
 
-def test_prepare_generates_one_ss_key_and_says_so():
+def test_prepare_generates_one_ss_seed_and_says_so():
     p = wmapp.prepare(text="x", invisible=True, invisible_mode="spread")
-    assert isinstance(p.spec.ss_key, int) and p.spec.ss_key > 0
-    assert [n.code for n in p.notes] == ["ss_key_generated"]
-    assert str(p.spec.ss_key) in p.notes[0].message and p.notes[0].data["ss_key"] == p.spec.ss_key
+    assert isinstance(p.spec.ss_seed, int) and p.spec.ss_seed > 0
+    assert [n.code for n in p.notes] == ["ss_seed_generated"]
+    assert str(p.spec.ss_seed) in p.notes[0].message and p.notes[0].data["ss_seed"] == p.spec.ss_seed
     # an explicit key is respected and silent
-    q = wmapp.prepare(text="x", invisible=True, invisible_mode="spread", ss_key=77)
-    assert q.spec.ss_key == 77 and q.notes == ()
+    q = wmapp.prepare(text="x", invisible=True, invisible_mode="spread", ss_seed=77)
+    assert q.spec.ss_seed == 77 and q.notes == ()
 
 
 def test_prepare_is_idempotent_on_a_prepared_spec():
@@ -241,8 +241,8 @@ def test_options_cannot_be_combined_with_a_prepared_spec(tmp_path):
 def test_spread_spectrum_mark_round_trips_with_the_generated_key(tmp_path):
     src, out = _image(tmp_path / "in.png", 640, 480), str(tmp_path / "out.png")
     r = wmapp.watermark(src, out, text="@me", seed=7, invisible=True, invisible_mode="spread")
-    assert r.ss_key and any(n.code == "ss_key_generated" for n in r.notes)
-    res = wmapp.extract(out, ss_key=r.ss_key)
+    assert r.ss_seed and any(n.code == "ss_seed_generated" for n in r.notes)
+    res = wmapp.extract(out, ss_seed=r.ss_seed)
     assert res.found and res.text == "@me" and res.scheme == "spread"
 
 
@@ -336,21 +336,43 @@ def _count_drawn_tiles(fn):
     return len(calls)
 
 
+def _count_lattice_tiles(monkeypatch, fn):
+    """How many lattice positions the grid builder walks: it draws one opacity jitter (rng.randint) for each, rendered or not."""
+    import types
+    from wmcore import visible
+    walked = []
+
+    class Counting(visible.random.Random):
+        def randint(self, a, b):
+            walked.append(1)
+            return super().randint(a, b)
+
+    monkeypatch.setattr(visible, "random", types.SimpleNamespace(Random=Counting))
+    fn()
+    return len(walked)
+
+
 @pytest.mark.parametrize("size, spacing", [((320, 240), 100), ((320, 240), 250), ((500, 333), 77), ((200, 200), 40)])
-def test_tile_estimate_equals_the_tiles_wmcore_actually_draws(size, spacing):
-    # The limit is only as good as the estimate: count real draws and demand equality, so a change to
-    # the grid loops in wmcore/visible.py breaks this test instead of silently unprotecting the server.
-    drawn = _count_drawn_tiles(lambda: wmcore.create_watermark_layer(size, "x", 12, 90, 30, spacing, None, seed=1))
-    assert wmapp.estimate_tiles(size, spacing) == drawn
+def test_tile_estimate_equals_the_lattice_positions_wmcore_walks(size, spacing, monkeypatch):
+    # The limit is only as good as the estimate: count the positions the builder really walks and demand equality, so a change
+    # to the grid loops in wmcore/visible.py breaks this test instead of silently unprotecting the server. (Since the builder
+    # skips tiles that cannot reach the picture, fewer tiles are RENDERED than walked: the estimate is an upper bound on that.)
+    make = lambda: wmcore.create_watermark_layer(size, "x", 12, 90, 30, spacing, None, seed=1)
+    walked = _count_lattice_tiles(monkeypatch, make)
+    assert wmapp.estimate_tiles(size, spacing) == walked
+    drawn = _count_drawn_tiles(make)
+    assert 0 < drawn <= walked
 
 
-def test_tile_estimate_includes_the_adaptive_infill_grid():
+def test_tile_estimate_includes_the_adaptive_infill_grid(monkeypatch):
     size, spacing = (320, 240), 100
     sens = np.ones((size[1], size[0]), dtype=np.float32)
-    drawn = _count_drawn_tiles(lambda: wmcore.create_watermark_layer(
+    make = lambda: wmcore.create_watermark_layer(
         size, "x", 12, 90, 30, spacing, None, seed=1, sensitivity_map=sens, adaptive_strength=0.6,
-        infill_spacing_divisor=2.0))
-    assert wmapp.estimate_tiles(size, spacing, adaptive=True, infill_divisor=2.0) == drawn
+        infill_spacing_divisor=2.0)
+    walked = _count_lattice_tiles(monkeypatch, make)
+    assert wmapp.estimate_tiles(size, spacing, adaptive=True, infill_divisor=2.0) == walked
+    assert 0 < _count_drawn_tiles(make) <= walked
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +395,7 @@ def test_batch_processes_every_image_with_a_shared_key_and_per_file_seeds(tmp_pa
                                 on_progress=lambda d, t: progress.append((d, t)))
     assert res.ok and len(res.results) == 3 and sorted(os.listdir(out)) == ["p0.png", "p1.png", "p2.png"]
     assert progress[0] == (0, 3) and progress[-1] == (3, 3)
-    assert isinstance(res.ss_key, int) and all(wmapp.extract(os.path.join(out, f), ss_key=res.ss_key).found for f in os.listdir(out))
+    assert isinstance(res.ss_seed, int) and all(wmapp.extract(os.path.join(out, f), ss_seed=res.ss_seed).found for f in os.listdir(out))
     assert "batch_images_start" in [n.code for n in seen] and "batch_images_done" in [n.code for n in res.notes]
 
 
@@ -491,26 +513,26 @@ def test_video_adaptive_track_can_be_turned_off_for_the_old_behavior(tmp_path):
 def test_extract_reports_not_found_with_a_useful_hint(tmp_path):
     res = wmapp.extract(_image(tmp_path / "plain.png"))
     assert not res.found and res.text is None
-    assert "pass --ss-key" in res.report_lines()[0]
-    assert "try --rescale" in wmapp.extract(_image(tmp_path / "plain.png"), ss_key=5).report_lines()[0]
+    assert "pass --ss-seed" in res.report_lines()[0]
+    assert "try --rescale" in wmapp.extract(_image(tmp_path / "plain.png"), ss_seed=5).report_lines()[0]
 
 
 def test_extract_mode_and_range_errors(tmp_path):
     img = _image(tmp_path / "plain.png")
-    with pytest.raises(wmapp.SpecError, match="requires --ss-key"):
+    with pytest.raises(wmapp.SpecError, match="requires --ss-seed"):
         wmapp.extract(img, mode="spread")
     for bad in ((2.0, 1.0), (0.0, 2.0), (-1.0, 2.0), (1.0, 1.0)):
         with pytest.raises(wmapp.SpecError, match="MIN < MAX"):
-            wmapp.extract(img, mode="spread", ss_key=1, rescale=True, rescale_range=bad)
+            wmapp.extract(img, mode="spread", ss_seed=1, rescale=True, rescale_range=bad)
 
 
 def test_extract_rescale_recovers_a_resized_image(tmp_path):
     src, out = _image(tmp_path / "in.png", 640, 480), str(tmp_path / "o.png")
-    wmapp.watermark(src, out, text="@me", seed=7, invisible=True, invisible_mode="spread", ss_key=4242)
+    wmapp.watermark(src, out, text="@me", seed=7, invisible=True, invisible_mode="spread", ss_seed=4242)
     small = str(tmp_path / "small.png")
     Image.open(out).convert("RGB").resize((480, 360), Image.LANCZOS).save(small)
-    assert not wmapp.extract(small, ss_key=4242).found                          # plain decode can't
-    res = wmapp.extract(small, ss_key=4242, rescale=True)
+    assert not wmapp.extract(small, ss_seed=4242).found                          # plain decode can't
+    res = wmapp.extract(small, ss_seed=4242, rescale=True)
     assert res.found and res.text == "@me" and res.scheme == "spread" and abs(res.rescaled_by - 4 / 3) < 0.02
     assert "recovered after resampling" in "\n".join(res.report_lines())
 
@@ -541,3 +563,31 @@ def test_extract_invisible_still_exports_its_old_names():
                  "_decode_at", "MAX_PLAUSIBLE_LENGTH", "main"):
         assert hasattr(e, name), name
     assert e.extract_invisible is wmcore.invisible.extract_invisible
+
+
+# ---------------------------------------------------------------------------
+# What an embedder refuses is the request's fault: a SpecError, never a bare ValueError
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("side, kw, fragment", [
+    (8, dict(invisible_mode="lsb"), "too small for an LSB"),                              # 64 px < 2 x 40 bits
+    (8, dict(invisible_mode="spread", ss_seed=5), "too small for a spread-spectrum"),      # 1 block < 40 bits
+    (64, dict(invisible_mode="lsb", invisible_text="a\x01b"), "control characters"),
+], ids=["lsb-too-small", "spread-too-small", "lsb-control-character"])
+def test_a_payload_the_image_cannot_carry_is_a_spec_error(tmp_path, side, kw, fragment):
+    out = tmp_path / "o.png"
+    with pytest.raises(wmapp.SpecError, match=fragment) as e:
+        wmapp.watermark(_image(tmp_path / "in.png", side, side), str(out), text="x", invisible=True, **kw)
+    assert isinstance(e.value, ValueError)                              # callers that caught ValueError keep working
+    assert isinstance(e.value.__cause__, wmcore.PayloadError)
+    assert not out.exists()                                             # nothing half-written is left behind
+
+
+def test_only_the_embedders_refusals_are_converted_any_other_value_error_is_still_a_bug(tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise ValueError("operands could not be broadcast together")    # what numpy raises from a real bug
+
+    monkeypatch.setattr(wmcore, "embed_invisible", boom)
+    with pytest.raises(ValueError, match="broadcast") as e:
+        wmapp.watermark(_image(tmp_path / "in.png"), str(tmp_path / "o.png"), text="x", invisible=True)
+    assert not isinstance(e.value, wmapp.SpecError)

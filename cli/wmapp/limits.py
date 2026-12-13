@@ -37,9 +37,14 @@ class Limits:
 
 
 def estimate_tiles(size, spacing, adaptive=False, infill_divisor=2.0):
-    """How many tiles wmcore's grid builder will draw for an image of `size`
+    """How many tiles wmcore's grid builder lays out for an image of `size`
     (mirrors the loops in wmcore.visible._build_grid_layer; the adaptive infill
-    grid is denser by infill_divisor in each direction)."""
+    grid is denser by infill_divisor in each direction). It is the number of
+    lattice positions the builder walks, which is also what the random stream
+    is drawn for, so it is an UPPER BOUND on the tiles actually rendered: the
+    builder skips the ones that cannot reach the picture (about half of them).
+    The limit stays on this number on purpose - it does not move with the
+    layer builder's optimisations, so what a server accepts does not change."""
     w, h = size
 
     def one(sp):

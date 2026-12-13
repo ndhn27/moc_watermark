@@ -360,8 +360,8 @@ def test_spread_mark_survives_jpeg_export_of_a_mostly_transparent_image(tmp_path
     Image.fromarray(arr, "RGBA").save(src)
     out = tmp_path / "out.jpg"
     wmapp.watermark(str(src), str(out), text="@me", seed=1, blend="multiply",
-                    invisible=True, invisible_mode="spread", ss_key=KEY)
-    assert wmapp.extract(str(out), mode="spread", ss_key=KEY).text == "@me"
+                    invisible=True, invisible_mode="spread", ss_seed=KEY)
+    assert wmapp.extract(str(out), mode="spread", ss_seed=KEY).text == "@me"
 
 
 def test_an_id_stamp_is_found_in_a_flattened_jpeg(tmp_path):
@@ -451,7 +451,7 @@ READABLE = {
 def test_which_hidden_marks_each_output_format_keeps_and_whether_the_user_is_told(tmp_path, fmt, mode):
     src = _opaque_png(tmp_path, 480, 360)
     out = tmp_path / ("out." + fmt)
-    kw = dict(ss_key=KEY) if mode == "spread" else {}
+    kw = dict(ss_seed=KEY) if mode == "spread" else {}
     r = wmapp.watermark(src, str(out), text="@me", seed=1, blend="multiply", invisible=True, invisible_mode=mode, **kw)
     readable = wmapp.extract(str(out), mode=mode, **kw).text == "@me"
     assert readable is READABLE[(fmt, mode)]
@@ -478,8 +478,8 @@ def test_a_spread_mark_under_transparent_pixels_needs_a_format_that_keeps_their_
         Image.fromarray(_rgba(w, h, np.full((h, w), fill, np.uint8), seed=seed), "RGBA").save(src)
         out = tmp_path / f"out{seed}{ext}"
         wmapp.watermark(str(src), str(out), text="@me", seed=1, blend="multiply", invisible=True,
-                        invisible_mode="spread", ss_key=KEY)
-        assert (wmapp.extract(str(out), mode="spread", ss_key=KEY).text == "@me") is readable
+                        invisible_mode="spread", ss_seed=KEY)
+        assert (wmapp.extract(str(out), mode="spread", ss_seed=KEY).text == "@me") is readable
 
 
 @pytest.mark.parametrize("ext", [".webp", ".tiff", ".bmp"])
@@ -709,7 +709,7 @@ def test_hidden_marks_read_back_from_a_sideways_stored_uncompressed_tiff(tmp_pat
     extra = dict(invisible=True, invisible_mode=mode, invisible_text=_MARK)
     read_kw = {}
     if mode == "spread":
-        extra["ss_key"] = read_kw["ss_key"] = KEY
+        extra["ss_seed"] = read_kw["ss_seed"] = KEY
     wmapp.watermark(str(src), str(marked), **FAINT, **extra)
     with Image.open(marked) as m:
         upright = np.asarray(m.convert("RGBA"))                                       # the picture the mark lives in

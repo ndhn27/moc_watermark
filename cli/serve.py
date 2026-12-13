@@ -19,11 +19,11 @@ Endpoints (all JSON errors are {"error": {"code": ..., "message": ...}}):
                               {"spec": {"text": "@me", "blend": "multiply", ...}, "format": "png",
                              "derive_seed_from": "photo1.jpg"}      (optional: per-file seed, as --batch does)
                             -> the watermarked image bytes; header X-WM-Result: JSON
-                            {ss_key, wm_id, id_layers, c2pa, kind, seconds, notes: [...]}
-    POST /api/extract       body: image bytes, X-WM-Spec: {"spec": {"ss_key": 123, "rescale": true}}
+                            {ss_seed (ss_key: deprecated copy), wm_id, id_layers, c2pa, kind, seconds, notes: [...]}
+    POST /api/extract       body: image bytes, X-WM-Spec: {"spec": {"ss_seed": 123, "rescale": true}}
                             -> JSON {found, text, scheme, rescaled_by, confidence, wm_id, record,
                             exact_match, message}. A watermark ID is looked up in THIS server's
-                            ledger (--ledger); `record` is cut down to public fields (no key, no settings)
+                            ledger (--ledger); `record` is cut down to public fields (no seed, no settings)
     POST /api/verify        body: file bytes -> the C2PA manifest summary (501 if C2PA isn't installed)
 
 Not a hosting platform. It is meant to run on your own machine (it binds
@@ -32,11 +32,13 @@ Not a hosting platform. It is meant to run on your own machine (it binds
   * requests can't name server-side paths (font, certificate, preview output, ledger...);
     those options exist for the CLI/Python API only (Option.local). --id records into the
     server's own ledger (--ledger, default ~/.watermark-tool/ledger.sqlite3) - a client can
-    neither pick the file nor read the spread-spectrum keys in it back,
+    neither pick the file nor read the spread-spectrum seeds in it back,
   * wmapp.SERVER_LIMITS cap upload size, pixel count, grid density and text length,
   * the Host header must be a loopback name or the bound address (DNS-rebinding),
   * no CORS unless you pass --cors-origin ORIGIN, and then only for that origin,
-  * at most --max-jobs images are processed at once; the rest get 503.
+  * at most --max-jobs images are processed at once; the rest get 503,
+  * a 500 says only "internal error (reference ...)": the exception itself (type, text, traceback) is written to the
+    server's log under that reference, not sent to the client.
 
 Images only over HTTP: video is large, slow and already well served by the CLI.
 """
@@ -44,7 +46,9 @@ Images only over HTTP: video is large, slow and already well served by the CLI.
 import argparse
 import io
 import json
+import logging
 import os
+import secrets
 import tempfile
 import threading
 import urllib.parse
@@ -63,6 +67,7 @@ _FORMATS = {"PNG": ("png", ".png", "image/png"), "JPEG": ("jpeg", ".jpg", "image
             "WEBP": ("webp", ".webp", "image/webp")}
 _ACCEPTED_INPUT = {"PNG", "JPEG", "WEBP", "BMP", "TIFF"}
 _LOOPBACK = {"localhost", "127.0.0.1", "[::1]", "::1"}
+_log = logging.getLogger("wmapp.serve")
 
 
 class _ApiError(Exception):
@@ -221,20 +226,37 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(err)
         except wmapp.LimitError as exc:
             self._error(_ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "limit", str(exc)))
+        except wmapp.LedgerFileError as exc:    # (before SpecError, its base) names a path on the server: not for a client
+            self._error(self._internal_error(exc))
         except wmapp.SpecError as exc:
             self._error(_ApiError(HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_spec", str(exc)))
         except wmapp.UnavailableError as exc:
             self._error(_ApiError(HTTPStatus.NOT_IMPLEMENTED, "unavailable", str(exc)))
-        except Exception as exc:    # a bug or a corrupt image: report it, keep the server up
-            self._error(_ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "internal", f"{type(exc).__name__}: {exc}"))
+        except Exception as exc:    # a bug: keep the server up, tell the client nothing about the inside of it
+            self._error(self._internal_error(exc))
+
+    def _internal_error(self, exc):
+        """The 500 for something the server did wrong. The CLIENT gets a fixed message and a reference; the exception (its
+        type, text and traceback - which can hold file paths, library internals, even pieces of the request) goes to the
+        server log under the same reference, where the person running the server can find it."""
+        ref = secrets.token_hex(4)
+        _log.error("request failed (reference %s): %s %s", ref, self.command, self.path.split("?", 1)[0], exc_info=exc)
+        return _ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "internal",
+                         f"internal error (reference {ref}); the details are in the server log")
 
     # -- endpoints ---------------------------------------------------------
 
-    def _sniff(self, data):
+    def _sniff(self, data, decode=True):
         try:
             with Image.open(io.BytesIO(data)) as img:
                 fmt, size = img.format, img.size
-        except (Image.UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+                max_pixels = self.server.limits.max_pixels
+                if decode and fmt in _ACCEPTED_INPUT and (max_pixels is None or size[0] * size[1] <= max_pixels):
+                    # Decode it (the header alone does not say it is whole): a truncated or corrupt upload is the client's
+                    # 415 here, not an exception from deep in the pipeline - which is a 500 whose details the client no
+                    # longer gets to read. An image over the pixel limit is not decoded; the pipeline refuses it (413).
+                    img.load()
+        except (Image.UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError, EOFError):
             raise _ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "bad_image", "the body is not a readable image")
         if fmt not in _ACCEPTED_INPUT:
             raise _ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "bad_image", f"unsupported image format {fmt}")
@@ -267,7 +289,7 @@ class _Handler(BaseHTTPRequestHandler):
             result = wmapp.watermark(src, dst, spec, limits=self.server.limits)
             with open(dst, "rb") as fh:
                 body = fh.read()
-            meta = {"ok": True, "kind": result.kind, "ss_key": result.ss_key, "c2pa": result.c2pa,
+            meta = {"ok": True, "kind": result.kind, "ss_seed": result.ss_seed, "ss_key": result.ss_seed, "c2pa": result.c2pa,
                     "wm_id": result.wm_id, "id_layers": result.id_layers,
                     "seconds": round(result.seconds, 3), "format": out[0], "width": size[0], "height": size[1],
                     "notes": _public_notes(result.notes, tmp)}
@@ -288,7 +310,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _verify(self, request, data):
         with tempfile.TemporaryDirectory(prefix="wm-") as tmp:
-            fmt, _ = self._sniff(data)
+            fmt, _ = self._sniff(data, decode=False)      # (a damaged file can still carry a manifest worth verifying)
             src = os.path.join(tmp, "input" + _FORMATS.get(fmt, ("", ".png", ""))[1])
             with open(src, "wb") as fh:
                 fh.write(data)
@@ -324,6 +346,8 @@ def main():
                    "looks IDs up in (default: $WATERMARK_TOOL_LEDGER or ~/.watermark-tool/ledger.sqlite3)")
     p.add_argument("--verbose", action="store_true", help="Log each request")
     args = p.parse_args()
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")     # errors (the 500s' details) go to stderr
     srv = make_server(args.host, args.port, args.web_dir, cors_origin=args.cors_origin,
                       allow_hosts=args.allow_host, max_jobs=args.max_jobs, verbose=args.verbose,
                       ledger=args.ledger)

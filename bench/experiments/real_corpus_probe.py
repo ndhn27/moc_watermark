@@ -1,4 +1,4 @@
-"""Real-photo / real-video measurements for the crop work (v28). The photos are whatever real images can be had offline:
+"""Real-photo / real-video measurements for the crop work. The photos are whatever real images can be had offline:
 skimage's bundled samples (astronaut, coffee, rocket, hubble_deep_field, retina), scipy's `face`, and OpenCV's sample
 photos (--data DIR holding building.jpg, board.jpg, messi5.jpg, fruits.jpg, home.jpg from
 https://raw.githubusercontent.com/opencv/opencv/4.x/samples/data/). The largest is 1411x1411 (2 MP, a retina micrograph);

@@ -1,7 +1,14 @@
 """Crop resync: read the spread-spectrum watermark ID from a CROPPED copy (a screenshot trimmed to the picture, a
 reframed repost, a thumbnail cut from one corner).
 
-Why a crop used to kill the mark (spread.py): the payload is tiled in RASTER order over the ORIGINAL image's 8x8
+Two layouts of an ID exist (spread.py, "lattice layout"), and a crop hurts them differently.
+
+LATTICE (what is stamped now): block (r, c) carries bit (41 * r + c) mod 112 whatever the picture's size, so a crop that keeps
+whole blocks only rotates the 112 bits - the plain decoder reads it with 112 rotations, left/right trims and picture
+widths with a factor in common with 112 included (problem 1 below does not exist for it). What this module still does for a
+lattice mark is problem 2: re-find the block grid when the crop is not a multiple of 8 pixels, and the scale search at the end.
+
+RASTER (pictures stamped before the lattice): the payload is tiled in RASTER order over the ORIGINAL image's 8x8
 block grid - bit i sits in block number i (row-major), period 112 bits for an ID. The decoder used to assume the
 copy's own block grid IS that grid. Three things can make it not so, and they are independent:
 
@@ -21,11 +28,13 @@ grid offsets (dy, dx) at once (8 ms at 1280x960, 21 ms at 3000x2000 - against 0.
 mark adds a large |correlation| only to blocks cut where the embedder cut them, so the offset whose blocks have the
 largest mean squared correlation is where the grid is. The decoder tries the best few, and always (0, 0).
 
-(1) Raster. Block (r, c) of the copy is block (r + R0, c + C0) of the original, whose width was bw0 blocks, so its
+(1) Raster (raster marks only). Block (r, c) of the copy is block (r + R0, c + C0) of the original, whose width was bw0 blocks, so its
 payload bit is ((r + R0) * bw0 + c + C0) mod 112 = (r * s + c + phi) mod 112 with s = bw0 mod 112 and
 phi = (R0 * bw0 + C0) mod 112 - only the pair (s, phi) matters, 112 x 112 hypotheses. Folding the correlations
 modulo 112 in both directions once (a 112 x 112 table, whatever the image size) makes every hypothesis a table
 lookup, so all 12,544 are tried in ~20 ms. The old decoder is the special case s = (the copy's width) mod 112.
+The lattice is the same formula with s fixed at 41: find_id_in_grid() tries that one slope first (112 hypotheses, 0.1 ms) and
+the other 111 slopes only if it finds nothing.
 
 What counts as a hit: a canonical, check-valid watermark ID (wmid.py), same as everywhere else. 12,544 hypotheses
 at 2**-40 each is ~1e-8 per attempt on an image with no mark (bench/results/CROP-NOTES.md measured 0 false IDs on
@@ -33,19 +42,20 @@ at 2**-40 each is ~1e-8 per attempt on an image with no mark (bench/results/CROP
 orient.py gives for mirrored copies: their accept rule ("valid UTF-8") is far too loose to run over this many
 hypotheses.
 
-Known limit, a property of how the mark was embedded and so of ANY decoder: payload bit (r * bw0 + c) mod 112
-means a given column c only ever carries bits spaced g = gcd(bw0, 112) apart, so after a left/right trim the
+Known limit of RASTER marks (not of the lattice), a property of how the mark was embedded and so of ANY decoder: payload bit
+(r * bw0 + c) mod 112 means a given column c only ever carries bits spaced g = gcd(bw0, 112) apart, so after a left/right trim the
 copy must still be at least g block-columns wide (g * 8 pixels) or some payload bits are gone for good. For almost
 every width g is tiny (1280 px: g = 16 -> 128 px; 1080 or 3000 px: g = 1). It bites only on widths that are a
 multiple of 56 blocks (448 px, 896 px, 1344 px, 1792 px ...): g is 56 or 112, so 448 / 896 px wide images lose
 the mark under ANY left/right trim and 1344 / 1792 px ones once trimmed below 448 / 896 px
-(bench/results/CROP-NOTES.md §4, rule checked on 10 cases). Top / bottom trims are never affected.
+(bench/results/CROP-NOTES.md §4, rule checked on 10 cases). Top / bottom trims are never affected. A lattice mark has no
+such limit: every column and every row of it holds all 112 bits, and any crop of 204 blocks or more holds them all.
 
 Not covered: a resize combined with a crop (the resize search in rescale.py does not re-align the grid), a crop
 combined with rotation or perspective.
 """
 
-import time
+import math
 from typing import NamedTuple, Optional
 
 import cv2
@@ -53,10 +63,11 @@ import numpy as np
 from PIL import Image
 
 from . import spread, wmid
+from .budget import as_budget, cost_full_read, cost_prescreen, cost_refine_step, cost_resample, cost_sweep_step
 from .orient import ORIENTATIONS, unflip
 
 P = spread.ID_PERIOD_BITS                       # 112: period of an ID on the wire, in bits / blocks
-DEFAULT_RESYNC_BUDGET_SECONDS = 10.0
+DEFAULT_RESYNC_BUDGET_SECONDS = 10.0            # reference seconds (budget.py): what the cost model says, not the clock
 DEFAULT_TOP_SHIFTS = 3                          # best-scoring (dy, dx) grid offsets tried per key, besides (0, 0)
 PRESCREEN_PATCH = 320                           # px side of the central patch a (key, orientation) is pre-screened on
 PRESCREEN_MIN_RATIO = 1.45                      # ...and the max/median grid-offset energy ratio it must reach there
@@ -74,12 +85,12 @@ class ResyncMatch(NamedTuple):
     key: Optional[int]             # the key that read it
     orientation: str               # "none" | "h" | "v" | "hv": what was done to the image (undone before decoding)
     shift: Optional[tuple]         # (dy, dx): where the 8x8 block grid starts in the (un-mirrored) copy
-    stride: Optional[int]          # s above (original width in blocks, mod 112)
+    stride: Optional[int]          # s above (original width in blocks, mod 112) - spread.ID_LATTICE_SLOPE for a lattice mark
     phase: Optional[int]           # phi above
-    budget_exhausted: bool         # ran out of time before covering every candidate (not a confirmed "nothing")
+    budget_exhausted: bool         # ran out of budget before covering every candidate (not a confirmed "nothing")
     confidence: Optional[float] = None   # total correlation mass behind the read: what picks between candidate reads
     cropped: bool = False          # the read needed a hypothesis the plain decoders do not make: a block grid that does
-                                   # not start at (0, 0), or a row length other than the copy's own width
+                                   # not start at (0, 0), or (raster marks) a row length other than the copy's own width
 
 
 def luma(img):
@@ -196,13 +207,7 @@ def shift_scores(cmap):
     return rows.reshape(8, w8 // 8, 8).sum(axis=1, dtype=np.float64) / (h8 // 8 * (w8 // 8))
 
 
-def _fold(grid):
-    """G[rho, m] = sum of grid[r, c] over r = rho, c = m (mod 112): the whole image reduced to a 112 x 112 table."""
-    bh, bw = grid.shape
-    hp, wp = -(-bh // P) * P, -(-bw // P) * P
-    pad = np.zeros((hp, wp), dtype=np.float64)
-    pad[:bh, :bw] = grid
-    return pad.reshape(hp // P, P, wp // P, P).sum(axis=(0, 2))
+_fold = spread.fold_blocks      # G[rho, m] = sum of grid[r, c] over r = rho, c = m (mod 112): the whole image as a 112 x 112 table
 
 
 _T = (np.arange(P)[:, None] * np.arange(P)[None, :]) % P            # _T[s, k] = (s * k) mod 112
@@ -220,12 +225,17 @@ def _stride_sums(g):
 
 
 def find_id_in_grid(grid):
-    """Search all 112 x 112 (stride, phase) hypotheses on one block grid. Returns (id, stride, phase, confidence) of
-    the most confident canonical, check-valid ID, or None. Cost: one pass over the grid + a few ms, independent of
-    image size."""
+    """Search one block grid for an ID. Returns (id, stride, phase, confidence) of the most confident canonical, check-valid
+    ID, or None. The lattice layout is tried first: stride is then spread.ID_LATTICE_SLOPE and 112 phases are tried. Only if
+    that reads nothing are all 112 x 112 (stride, phase) hypotheses of the RASTER layout (pictures stamped before the lattice).
+    Cost: one pass over the grid + a few ms, independent of image size."""
     if grid.size < P:
         return None
-    b = _stride_sums(_fold(grid))                                                  # (112 s, 112 j)
+    g = _fold(grid)
+    lattice = spread.read_id_from_table(g)
+    if lattice is not None:
+        return lattice[0], spread.ID_LATTICE_SLOPE, lattice[1], lattice[2]
+    b = _stride_sums(g)                                                            # (112 s, 112 j)
     # phase phi rotates the bit positions: payload bit i at phase phi is b[s, (32 + i - phi) mod 112]
     by = np.packbits(b[:, _KPHI] > 0, axis=2)                                      # (112 s, 112 phi, 10 bytes)
     ok = _ALPHABET_OK[by].all(axis=2)
@@ -238,6 +248,16 @@ def find_id_in_grid(grid):
         if best is None or conf > best[3]:
             best = (text, int(s), int(phi), conf)
     return best
+
+
+def grid_shift_scores(img, key, orientation="none"):
+    """(8, 8) correlation energy of `key` at each offset of the 8x8 block grid of `img` (mirrored back by `orientation`
+    first): the very numbers the search ranks its candidate offsets by. The mark is on the grid that starts where the
+    energy peaks - (0, 0) for a copy that was not cropped (or cropped by whole blocks)."""
+    y = luma(img)
+    if orientation != "none":
+        y = np.ascontiguousarray(unflip(y, orientation))
+    return shift_scores(cv2.filter2D(y, -1, key_pattern(key), anchor=(0, 0), borderType=cv2.BORDER_REPLICATE))
 
 
 def _passes_prescreen(patch, pattern, min_ratio):
@@ -258,7 +278,11 @@ def find_spread_spectrum_id_resync(img, keys, *, orientations=ORIENTATIONS, top_
     docstring). Every key is tried in every orientation (a mirrored copy is un-mirrored first, as in orient.py), each
     on the grid at offset (0, 0) and at the `top_shifts` best-scoring offsets, each with the full (stride, phase)
     search. Returns the MOST CONFIDENT read of all of them as a ResyncMatch (`confidence` = total correlation mass
-    behind the ID); `budget_exhausted` is True when `max_seconds` ran out before every candidate was tried.
+    behind the ID); `budget_exhausted` is True when the budget ran out before every candidate was tried.
+
+    `max_seconds` is a budget in REFERENCE seconds (budget.py): each pre-screen and each full read is charged a fixed
+    cost from a cost model, not the time it took, so the same copy and keys end the same way on any machine. A number,
+    None (unlimited) or a budget.Budget to share.
 
     Why the most confident of ALL, not the first that reads: a wrong key reads the real ID a good part of the time (the
     key is not a secret - spread.py, bench/results/CROP-NOTES.md §5), so with a ledger of several keys the first key to
@@ -276,7 +300,7 @@ def find_spread_spectrum_id_resync(img, keys, *, orientations=ORIENTATIONS, top_
 
     Cost is proportional to len(keys) x len(orientations). `keys` may be a single int or a list."""
     keys = [keys] if isinstance(keys, (int, np.integer)) else list(keys)
-    deadline = time.monotonic() + max_seconds
+    budget = as_budget(max_seconds)
     y0 = luma(img)
     best = None                                     # the most confident ResyncMatch so far
     exhausted = False
@@ -284,6 +308,7 @@ def find_spread_spectrum_id_resync(img, keys, *, orientations=ORIENTATIONS, top_
         y = y0 if orientation == "none" else np.ascontiguousarray(unflip(y0, orientation))
         if min(y.shape) < 2 * spread.SS_BLOCK:
             continue
+        budget.charge(cost_resample(y.size))        # (making the orientation's plane and looking for the pre-screen patch)
         patch = None
         if prescreen and min(y.shape) >= PRESCREEN_MIN_SIDE:
             c, status = find_patch(y, PRESCREEN_PATCH)
@@ -291,12 +316,15 @@ def find_spread_spectrum_id_resync(img, keys, *, orientations=ORIENTATIONS, top_
                 t, l = _patch_origin(*y.shape, PRESCREEN_PATCH, c)
                 patch = np.ascontiguousarray(y[t:t + PRESCREEN_PATCH, l:l + PRESCREEN_PATCH])
         for key in keys:
-            if time.monotonic() > deadline:
+            if budget.exhausted():
                 exhausted = True
                 break
             pattern = key_pattern(key)
-            if patch is not None and not _passes_prescreen(patch, pattern, PRESCREEN_MIN_RATIO):
-                continue
+            if patch is not None:
+                budget.charge(cost_prescreen())
+                if not _passes_prescreen(patch, pattern, PRESCREEN_MIN_RATIO):
+                    continue
+            budget.charge(cost_full_read(y.size))
             cmap = cv2.filter2D(y, -1, pattern, anchor=(0, 0), borderType=cv2.BORDER_REPLICATE)
             scores = shift_scores(cmap)
             ranked = [divmod(int(i), 8) for i in np.argsort(-scores, axis=None)]
@@ -304,7 +332,10 @@ def find_spread_spectrum_id_resync(img, keys, *, orientations=ORIENTATIONS, top_
             for dy, dx in candidates:
                 hit = find_id_in_grid(grid_at(cmap, dy, dx))
                 if hit is not None and (best is None or hit[3] > best.confidence):
-                    plain = (dy, dx) == (0, 0) and hit[1] == (y.shape[1] // spread.SS_BLOCK) % P
+                    # "plain": a read the plain decoders could have made - the grid starts at (0, 0) and the layout is the
+                    # copy's own (a lattice read, which the plain decoder makes for any crop of whole blocks, or a raster
+                    # read whose stride is the copy's width)
+                    plain = (dy, dx) == (0, 0) and hit[1] in (spread.ID_LATTICE_SLOPE, (y.shape[1] // spread.SS_BLOCK) % P)
                     best = ResyncMatch(hit[0], int(key), orientation, (dy, dx), hit[1], hit[2], False, hit[3], not plain)
         if exhausted:
             break
@@ -398,17 +429,20 @@ def _patch_ratio(y, pattern, f, dst, center=None):
     return None if p is None else _ratio(p, pattern)
 
 
-def _sweep_all(y, patterns, scale_range, deadline, dst=_SWEEP_PATCH, center=None):
+def _sweep_all(y, patterns, scale_range, budget, dst=_SWEEP_PATCH, center=None):
     """vals[k, i]: the patch statistic of key k at candidate factor grid[i] (nan where the patch does not fit). The
-    resampled patch is shared by all keys. Returns (grid, vals), or (grid, None) if the deadline passed."""
+    resampled patch is shared by all keys. Returns (grid, vals), or (grid, None) if the budget ran out (a budget.Budget;
+    each candidate factor is charged cost_sweep_step(len(patterns)) once its patch exists)."""
+    budget = as_budget(budget)
     grid = np.exp(np.arange(np.log(scale_range[0]), np.log(scale_range[1]), _SWEEP_LOG_STEP))
     vals = np.full((len(patterns), len(grid)), np.nan)
     for i, f in enumerate(grid):
-        if i % 32 == 0 and time.monotonic() > deadline:
+        if budget.exhausted():
             return grid, None
         p = _patch_at(y, float(f), dst, center)
         if p is None:
             continue
+        budget.charge(cost_sweep_step(len(patterns)))
         for k, pattern in enumerate(patterns):
             r = _ratio(p, pattern)
             if r is not None:
@@ -433,12 +467,14 @@ def _ranked_peaks(row, grid):
     return peaks
 
 
-def _refine(y, pattern, f0, deadline, center=None):
+def _refine(y, pattern, f0, budget, center=None):
+    budget = as_budget(budget)
     best_f, best_r = f0, -1.0
     steps = int(_REFINE_HALF_WIDTH / _REFINE_LOG_STEP)
     for k in range(-steps, steps + 1):
-        if time.monotonic() > deadline:
+        if budget.exhausted():
             break
+        budget.charge(cost_refine_step())
         f = f0 * float(np.exp(k * _REFINE_LOG_STEP))
         # the biggest patch that fits the copy: a small copy (a crop shrunk to 300 px) has no room for 512 px, and
         # without this fallback its scale was never refined (the first version of this change dropped it: 64 of 84)
@@ -494,8 +530,19 @@ def _scaled_match(restored_shape, region_origin, key, f, found):
     slack_y = _SCALE_TOLERANCE * (t + h / 2) + 1
     slack_x = _SCALE_TOLERANCE * (l + w / 2) + 1
     near = lambda d, slack: min(d % 8, 8 - d % 8) <= slack
-    ds = (hit[1] - (w // spread.SS_BLOCK) % P + P // 2) % P - P // 2
-    plain = near(dy, slack_y) and near(dx, slack_x) and abs(ds) <= _SCALE_TOLERANCE * (w // spread.SS_BLOCK) + 1
+    if hit[1] == spread.ID_LATTICE_SLOPE:
+        # A lattice mark shows a crop as a rotation of its 112 bits (the width of the copy says nothing). The decoded region
+        # starts at block (t / 8, l / 8) of the restored image, where an uncropped copy reads at phase 41 * (t / 8) + (l / 8)
+        # (mod 112) - give or take the blocks a scale error moves the grid by, the same slack as for the offsets.
+        slope = spread.ID_LATTICE_SLOPE
+        base = slope * (t // spread.SS_BLOCK) + l // spread.SS_BLOCK
+        reach_y, reach_x = math.ceil(slack_y / spread.SS_BLOCK), math.ceil(slack_x / spread.SS_BLOCK)
+        uncropped = {(base + slope * a + b) % P for a in range(-reach_y, reach_y + 1) for b in range(-reach_x, reach_x + 1)}
+        layout_plain = hit[2] in uncropped
+    else:
+        ds = (hit[1] - (w // spread.SS_BLOCK) % P + P // 2) % P - P // 2
+        layout_plain = abs(ds) <= _SCALE_TOLERANCE * (w // spread.SS_BLOCK) + 1
+    plain = near(dy, slack_y) and near(dx, slack_x) and layout_plain
     return ScaledMatch(hit[0], int(key), f, (dy, dx), hit[1], hit[2], False, not plain, hit[3])
 
 
@@ -503,8 +550,10 @@ def find_spread_spectrum_id_resync_scaled(img, keys, *, scale_range=SCALE_RANGE,
                                           max_seconds=DEFAULT_RESYNC_BUDGET_SECONDS, chunk_keys=SCALE_CHUNK_KEYS):
     """Read a watermark ID from a copy that was resized AND cropped (unmirrored only; see the section comment). Returns
     a ScaledMatch (the most confident read over all keys at the scale that read); `budget_exhausted` is True when
-    `max_seconds` ran out before every candidate was tried (not a confirmed 'nothing'), with `keys_reached` = how many keys
-    were swept by then.
+    the budget ran out before every candidate was tried (not a confirmed 'nothing'), with `keys_reached` = how many keys
+    were swept by then. `max_seconds` is a budget in REFERENCE seconds, as for find_spread_spectrum_id_resync: a sweep
+    step, a refinement step, a resample and a read are each charged a fixed cost (budget.py), so the point where the
+    search gives up - and `keys_reached` - do not depend on the machine. A number, None (unlimited) or a budget.Budget.
 
     Keys are taken in the order given (the ledger lists the newest stamps first, and a repost is most often of a recent one)
     in rounds of `chunk_keys`: a round is swept (~0.4 s per key: the filter on a 384 px patch at 555 scales), its candidates
@@ -514,7 +563,7 @@ def find_spread_spectrum_id_resync_scaled(img, keys, *, scale_range=SCALE_RANGE,
     16 mark coefficients is exact to 1e-7 but costs ~30 ms per scale however many keys, ~17 s for the sweep: it only wins
     above ~25 keys and is still slow, so it is not used - CROP-NOTES.md §8d.)"""
     keys = [keys] if isinstance(keys, (int, np.integer)) else list(keys)
-    deadline = time.monotonic() + max_seconds
+    budget = as_budget(max_seconds)
     y = luma(img)
     none = ScaledMatch(None, None, None, None, None, None, False)
     if not keys or min(y.shape) < 96:              # (this guard was tied to the sweep patch size and so silently
@@ -537,10 +586,10 @@ def find_spread_spectrum_id_resync_scaled(img, keys, *, scale_range=SCALE_RANGE,
                 break
     reached = 0
     for start in range(0, len(keys), max(1, chunk_keys)):
-        if time.monotonic() > deadline:
+        if budget.exhausted():
             return none._replace(budget_exhausted=True, keys_reached=reached)
         round_idx = list(range(start, min(start + max(1, chunk_keys), len(keys))))
-        grid, vals = _sweep_all(y, [patterns[i] for i in round_idx], scale_range, deadline, dst, center)
+        grid, vals = _sweep_all(y, [patterns[i] for i in round_idx], scale_range, budget, dst, center)
         if vals is None:
             return none._replace(budget_exhausted=True, keys_reached=reached)
         reached = round_idx[-1] + 1
@@ -548,17 +597,19 @@ def find_spread_spectrum_id_resync_scaled(img, keys, *, scale_range=SCALE_RANGE,
         for rank in range(_PEAKS_PER_KEY):
             queue = sorted(((peaks[i][rank][0], i) for i in round_idx if len(peaks[i]) > rank), reverse=True)
             for _z, k in queue:
-                if time.monotonic() > deadline:
+                if budget.exhausted():
                     return none._replace(budget_exhausted=True, keys_reached=reached)
-                f1 = _refine(y, patterns[k], peaks[k][rank][1], deadline, center)
+                f1 = _refine(y, patterns[k], peaks[k][rank][1], budget, center)
                 for off in _DECODE_OFFSETS:
-                    if time.monotonic() > deadline:
+                    if budget.exhausted():
                         return none._replace(budget_exhausted=True, keys_reached=reached)
                     f = f1 * float(np.exp(off * _REFINE_LOG_STEP))
+                    budget.charge(cost_resample(y.size))
                     restored = _resample(y, f)
                     if min(restored.shape) < 2 * spread.SS_BLOCK:
                         continue
                     region, origin = _central_region(restored, (round(center[0] * f), round(center[1] * f)))
+                    budget.charge(cost_full_read(region.size))
                     if _read_restored(region, patterns[k], top_shifts) is None:
                         continue
                     # The scale reads. Every key (the whole ledger, not only this round) is judged at THIS restored region
@@ -567,8 +618,11 @@ def find_spread_spectrum_id_resync_scaled(img, keys, *, scale_range=SCALE_RANGE,
                     pr = _central_region(region, None, 320 * 320)[0]
                     best = None
                     for kk in range(len(keys)):
-                        if kk != k and not _passes_prescreen(pr, patterns[kk], STAGE3_MIN_RATIO):
-                            continue
+                        if kk != k:
+                            budget.charge(cost_prescreen())
+                            if not _passes_prescreen(pr, patterns[kk], STAGE3_MIN_RATIO):
+                                continue
+                        budget.charge(cost_full_read(region.size))
                         found = _read_restored(region, patterns[kk], top_shifts)
                         if found is not None and (best is None or found[2][3] > best.confidence):
                             best = _scaled_match(restored.shape, origin, keys[kk], f, found)

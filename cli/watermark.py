@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """
-watermark.py - Apply a tiled, diagonal grid watermark to images and videos,
+watermark.py - Apply a tiled grid watermark to images and videos,
 with several layers of removal-resistance stacked on top of the basic grid.
 
-Why a diagonal grid instead of a single corner logo?
+Why a grid instead of a single corner logo?
   - A corner logo is gone with a single crop, and small-area AI inpainting
     can erase it easily.
-  - A diagonal grid covers the whole image (or every video frame), so
-    removing it cleanly means an AI (or a human) essentially has to repaint
-    the entire frame. That's far more effort, and it tends to leave
-    artifacts or blur, especially over detailed areas (faces, text).
+  - The grid repeats the text across the whole image (or every video frame),
+    in a staggered lattice (rows offset by half a tile) with each tile
+    turned by --angle. Removing it means finding every tile, and a crop
+    that keeps more than a few hundred pixels keeps part of it.
+  - Be clear about what that buys: at the defaults the ink covers about 7%
+    of the pixels (thin text strokes), not the whole frame. A blind
+    top-hat + inpaint attack erases it cleanly from smooth pictures and mostly
+    wrecks textured ones; a remover that knows the strokes' positions fills
+    them with small smudges (bench/results/VISIBLE-ATTACK-NOTES.md). Treat it
+    as attribution and a deterrent, not protection against a determined remover.
 
 Removal-resistance features:
   - Per-tile jitter (position / opacity / rotation), seeded with --seed.
@@ -27,19 +33,21 @@ Removal-resistance features:
   - An optional invisible backup mark (--invisible, images only), in one of
     two schemes (--invisible-mode):
       - lsb (default): a simple least-significant-bit payload spread
-        across the image. Fast, no key needed, but NOT robust to
+        across the image. Fast, no seed needed, but NOT robust to
         recompression, resizing, or screenshots - it's meant only as a
         lightweight fallback: if the visible grid is cropped or painted
         over on a losslessly-saved (PNG) copy, this can still confirm
         provenance.
       - spread: a block-DCT spread-spectrum payload that DOES survive
         ordinary JPEG recompression and a block-aligned crop, at the cost
-        of needing --ss-key to read it back later (one is generated and
+        of needing --ss-seed to read it back later (one is generated and
         printed for you if omitted), being slower, and needing a
-        reasonably large image. See wmcore.py's module comment above
-        embed_spread_spectrum() and the README for the full tradeoffs -
-        in particular, --ss-key is a reproducibility key like --seed, not
-        an access-control secret.
+        reasonably large image. See the module docstring of
+        wmcore/spread.py and the README for the full tradeoffs -
+        in particular, --ss-seed is a reproducibility value like --seed,
+        NOT a secret key: it only picks one of 65,536 spreading patterns
+        and a wrong seed still reads the mark (an ID, 16-41% of the time
+        on real photos), so anyone can read the mark without it.
     Use extract_invisible.py to read either one back.
   - Provenance metadata (images only): --author / --copyright get written
     into real EXIF (JPEG, via piexif) or PNG text chunks, so tools and
@@ -47,7 +55,7 @@ Removal-resistance features:
     never look at the pixels at all. This is a separate, complementary
     signal - anyone can strip metadata, so don't rely on it alone.
   - Content-adaptive placement (--adaptive): a lightweight face detector
-    (opencv's bundled Haar cascade) plus a local detail-energy signal find
+    (YuNet, through OpenCV's cv2.FaceDetectorYN) plus a local detail-energy signal find
     the faces / high-detail "main subject" regions where a clean
     inpaint-based removal is most likely to leave a visible seam, and the
     grid gets denser (and, for --blend multiply/overlay, darker) exactly
@@ -61,7 +69,8 @@ Video support:
     grid/jitter/blend math stamps every frame; frame compositing is
     parallelized across --workers processes, and (if ffmpeg is on PATH)
     the result is re-encoded to H.264 with the original audio track muxed
-    back in, in one pass. --invisible/--author/--copyright don't apply to
+    back in, in one pass (the audio is copied untouched when its codec fits
+    the output container, else re-encoded to AAC 192k, with a note). --invisible/--author/--copyright don't apply to
     video and are ignored with a note.
 
 Batch mode (--batch) parallelizes across files with --workers processes
@@ -84,7 +93,7 @@ Usage:
 
     # invisible mark that survives JPEG recompression (spread-spectrum)
     python3 watermark.py input.jpg output.jpg --text "@yourhandle" \\
-        --invisible --invisible-mode spread --ss-key 20260918
+        --invisible --invisible-mode spread --ss-seed 20260918
 
     # content-adaptive placement: denser + darker over faces/main subject
     python3 watermark.py input.jpg output.png --text "@yourhandle" \\
@@ -92,7 +101,7 @@ Usage:
 
     # read back the invisible mark later
     python3 extract_invisible.py output.png
-    python3 extract_invisible.py output.jpg --mode spread --ss-key 20260918
+    python3 extract_invisible.py output.jpg --mode spread --ss-seed 20260918
 
 Architecture:
     This file is only the CLI shell: it turns argv into a wmapp.WatermarkSpec
@@ -127,10 +136,10 @@ def _print_note(note):
 
 def apply_watermark(input_path, output_path, text, **options):
     """Backward-compatible wrapper: watermark one still image, keyword options
-    as before (opacity, blend, invisible, ss_key, c2pa, ...). New code should
-    call wmapp.watermark(), which also resolves a missing ss_key / dev cert for
+    as before (opacity, blend, invisible, ss_seed, c2pa, ...). New code should
+    call wmapp.watermark(), which also resolves a missing ss_seed / dev cert for
     you and returns a FileResult; this keeps the old contract - no run-level
-    resolution (invisible_mode="spread" without ss_key raises ValueError), and
+    resolution (invisible_mode="spread" without ss_seed raises ValueError), and
     warnings printed to stdout."""
     spec = wmapp.WatermarkSpec(text=text, **options)
     wmapp.watermark_file(input_path, output_path, wmapp.Prepared(spec), on_note=_print_note)
@@ -138,7 +147,7 @@ def apply_watermark(input_path, output_path, text, **options):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Apply a diagonal grid watermark to an image or video, resistant to cropping and inpainting."
+        description="Apply a tiled grid watermark to an image or video (it survives cropping; it is a deterrent, not a defence against a determined remover)."
     )
     parser.add_argument("input", help="Input image/video file (or folder if using --batch)")
     parser.add_argument("output", help="Output image/video file (or folder if using --batch)")
@@ -181,8 +190,13 @@ def main():
             on_note=_print_note, on_progress=_batch_progress(),
         )
     else:
-        wmapp.watermark_file(args.input, args.output, prepared, workers=workers,
-                             show_progress=True, on_note=_print_note)
+        try:
+            wmapp.watermark_file(args.input, args.output, prepared, workers=workers,
+                                 show_progress=True, on_note=_print_note)
+        except (wmapp.SpecError, wmapp.UnavailableError) as exc:
+            # What the request can't do with THIS file (an image too small for the hidden mark, say): a usage
+            # error like the ones prepare() raises above, not a traceback. --batch already reports these per file.
+            parser.error(str(exc))
         print(f"Saved: {args.output}")
 
 

@@ -541,6 +541,15 @@
         </div>
 
         <div class="field">
+          <label class="srv-toggle" for="wm-jitter">
+            <input type="checkbox" id="wm-jitter" checked />
+            Jitter each tile
+          </label>
+          <p class="hint">Random offset, rotation and opacity per tile (as the CLI does), so the grid is not a regular pattern a filter can model.
+            It does not make the mark hard to erase: see Known limitations.</p>
+        </div>
+
+        <div class="field">
           <label>Watermark color</label>
           <div class="swatches">
             <button type="button" class="swatch active" data-color="#ffffff" style="--swatch:#ffffff"></button>
@@ -841,6 +850,7 @@
   const spacingInput = document.getElementById('wm-spacing');
   const fontsizeInput = document.getElementById('wm-fontsize');
   const angleInput = document.getElementById('wm-angle');
+  const jitterInput = document.getElementById('wm-jitter');
 
   const opacityValue = document.getElementById('opacity-value');
   const spacingValue = document.getElementById('spacing-value');
@@ -885,30 +895,63 @@
     requestAnimationFrame(() => { rafPending = false; redraw(); });
   }
 
-  function drawWatermarkGrid(width, height, text, opacityPct, spacing, fontSize, angleDeg, color) {
+  // The CLI's per-tile jitter (wmcore/visible.py: jitter_pos 0.35 of the spacing, jitter_opacity 40/255, jitter_angle 8 degrees),
+  // seeded so that the preview and the exported file draw the same pattern. mulberry32: a small, well-known 32-bit PRNG.
+  const JITTER_POS = 0.35, JITTER_OPACITY = 40 / 255, JITTER_ANGLE_DEG = 8;
+  function mulberry32(a) {
+    return function () {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function newSeed() { return (Math.random() * 4294967296) >>> 0; }
+
+  // `seed` = null draws the plain regular grid (the same pixels as before jitter existed).
+  function drawWatermarkGrid(width, height, text, opacityPct, spacing, fontSize, angleDeg, color, seed) {
     if (!text) return;
     const [r, g, b] = hexToRgb(color);
+    const baseAlpha = Math.max(0, Math.min(100, opacityPct)) / 100;
     ctx.save();
     ctx.translate(width / 2, height / 2);
     ctx.rotate(angleDeg * Math.PI / 180);
     ctx.font = `bold ${fontSize}px "Noto Sans KR", "Malgun Gothic", "Apple SD Gothic Neo", -apple-system, "Segoe UI", Roboto, sans-serif`;
-    ctx.fillStyle = `rgba(${r},${g},${b},${Math.max(0, Math.min(100, opacityPct)) / 100})`;
+    ctx.fillStyle = `rgba(${r},${g},${b},${baseAlpha})`;
     ctx.textBaseline = 'top';
 
+    const jittered = seed !== null && seed !== undefined;
+    const rand = jittered ? mulberry32(seed) : null;
+    const uni = (lo, hi) => lo + (hi - lo) * rand();
+    const tw = jittered ? ctx.measureText(text).width : 0;
+    const th = fontSize;
     const diagonal = Math.sqrt(width * width + height * height) + spacing * 2;
     const half = diagonal / 2;
     let row = 0;
     for (let y = -half; y < half; y += spacing) {
       const offsetX = (row % 2 === 1) ? spacing / 2 : 0;
       for (let x = -half - spacing; x < half + spacing; x += spacing) {
-        ctx.fillText(text, x + offsetX, y);
+        if (!jittered) {
+          ctx.fillText(text, x + offsetX, y);
+          continue;
+        }
+        const dx = uni(-JITTER_POS, JITTER_POS) * spacing;
+        const dy = uni(-JITTER_POS, JITTER_POS) * spacing;
+        const da = uni(-JITTER_ANGLE_DEG, JITTER_ANGLE_DEG) * Math.PI / 180;
+        const alpha = Math.max(0, Math.min(1, baseAlpha + uni(-JITTER_OPACITY, JITTER_OPACITY)));
+        ctx.save();
+        ctx.translate(x + offsetX + dx + tw / 2, y + dy + th / 2);      // turn each tile about its own centre
+        ctx.rotate(da);
+        ctx.fillStyle = `rgba(${r},${g},${b},${alpha})`;
+        ctx.fillText(text, -tw / 2, -th / 2);
+        ctx.restore();
       }
       row++;
     }
     ctx.restore();
   }
 
-  function redrawFor(imgEl) {
+  function redrawFor(imgEl, seed) {
     canvas.width = imgEl.naturalWidth;
     canvas.height = imgEl.naturalHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -925,14 +968,15 @@
       Number(spacingInput.value),
       Number(fontsizeInput.value),
       Number(angleInput.value),
-      currentColor
+      currentColor,
+      jitterInput.checked ? seed : null
     );
   }
 
   function redraw() {
     const entry = activeEntry();
     if (!entry) return;
-    redrawFor(entry.img);
+    redrawFor(entry.img, entry.seed);
     metaRes.textContent = entry.img.naturalWidth + ' × ' + entry.img.naturalHeight + 'px';
     metaFormat.textContent = outputFormat.toUpperCase();
     downloadHint.textContent = 'Matches the original ' + entry.img.naturalWidth + '×' + entry.img.naturalHeight + 'px resolution';
@@ -1000,7 +1044,7 @@
       reader.onload = (e) => {
         const img = new Image();
         img.onload = () => {
-          const entry = { id: nextId++, name, img, file };
+          const entry = { id: nextId++, name, img, file, seed: newSeed() };
           images.push(entry);
           addThumb(entry);
           if (firstNewId === null) firstNewId = entry.id;
@@ -1068,6 +1112,8 @@
     angleValue.textContent = angleInput.value + '°';
     scheduleRedraw();
   });
+
+  jitterInput.addEventListener('change', scheduleRedraw);
 
   swatches.forEach((sw) => {
     sw.addEventListener('click', () => {
@@ -1206,10 +1252,10 @@
     };
     if (error) add(error.message, 'error');
     if (meta) {
-      if (meta.ss_key !== null && meta.ss_key !== undefined) {
-        add('Key to read the hidden mark back: ' + meta.ss_key + ' (save it - it is not stored anywhere)', 'key');
-        const k = serverInputs.ss_key;
-        if (k && !k.input.value) k.input.value = meta.ss_key;   // later images in a batch reuse it
+      if (meta.ss_seed !== null && meta.ss_seed !== undefined) {
+        add('Seed to read the hidden mark back: ' + meta.ss_seed + ' (save it - it is not stored anywhere). It is a seed, not a secret key: a wrong seed still reads the mark about 1 time in 4 or more, so anyone can read it.', 'key');
+        const k = serverInputs.ss_seed;
+        if (k && !k.input.value) k.input.value = meta.ss_seed;   // later images in a batch reuse it
       }
       (meta.notes || []).forEach((n) => add(n.message.replace(/^(Note|Warning): /, '')));
     }
@@ -1264,7 +1310,7 @@
         while (usedNames.has(name)) { name = entry.name + '_watermark_' + n + '.' + ext; n++; }
         usedNames.add(name);
         zipFiles.push({ name, data: new Uint8Array(await blob.arrayBuffer()) });
-        showServerResult(meta);        // also carries a generated ss_key into the form for the next image
+        showServerResult(meta);        // also carries a generated ss_seed into the form for the next image
       }
       progressLabel.textContent = 'Building .zip…';
       await new Promise((r) => setTimeout(r, 0));
@@ -1322,7 +1368,7 @@
     const mime = outputFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
     const ext = outputFormat === 'jpeg' ? 'jpg' : 'png';
     const quality = outputFormat === 'jpeg' ? 0.98 : undefined;
-    redrawFor(entry.img);
+    redrawFor(entry.img, entry.seed);
     const blob = await canvasToBlob(mime, quality);
     if (blob) triggerDownload(blob, entry.name + '_watermark.' + ext);
   });
@@ -1348,7 +1394,7 @@
       // yield so the progress bar actually paints between images
       await new Promise((r) => setTimeout(r, 0));
 
-      redrawFor(entry.img);
+      redrawFor(entry.img, entry.seed);
       const blob = await canvasToBlob(mime, quality);
       const data = new Uint8Array(await blob.arrayBuffer());
 

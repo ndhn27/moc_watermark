@@ -126,7 +126,7 @@ def test_a_single_valid_looking_decode_is_not_accepted(monkeypatch):
     resized = _resized(_stamped(), 0.75)
     calls = {"n": 0}
 
-    def flaky(corrs, max_length=10000):
+    def flaky(corrs, max_length=10000, soft_header=True):
         calls["n"] += 1
         return None if calls["n"] == 1 else f"junk{calls['n']}"  # 1st call = the plain, unresized decode
 
@@ -141,7 +141,7 @@ def test_the_same_decode_at_two_widths_is_accepted(monkeypatch):
     resized = _resized(_stamped(), 0.75)
     calls = {"n": 0}
 
-    def stable(corrs, max_length=10000):
+    def stable(corrs, max_length=10000, soft_header=True):
         calls["n"] += 1
         return None if calls["n"] == 1 else "@corroborated"
 
@@ -159,7 +159,7 @@ def test_control_character_payloads_are_rejected(monkeypatch):
     resized = _resized(_stamped(), 0.75)
     calls = {"n": 0}
 
-    def nul_run(corrs, max_length=10000):
+    def nul_run(corrs, max_length=10000, soft_header=True):
         calls["n"] += 1
         return None if calls["n"] == 1 else "\x00\x00\x00\x00"
 

@@ -1,0 +1,6 @@
+# Research material that stays in the repository (and its history) but is left out of `git archive`, GitHub's "Download ZIP"
+# and source tarballs: raw outputs and plots of the experiments, ~1.1 MB of the ~3 MB. Nothing in cli/, web/ or tests/ reads
+# them. Kept in archives: the written findings (bench/results/*-NOTES.md), the experiment scripts, and the benchmark framework
+# that tests/ imports (bench/*.py). Delete this file to get everything in archives again.
+bench/results/*/ export-ignore
+bench/results/*.txt export-ignore

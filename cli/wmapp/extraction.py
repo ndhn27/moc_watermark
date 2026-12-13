@@ -6,12 +6,12 @@ wording of the outcome, so every front-end reports it the same way.
 
 A payload that is a well-formed watermark ID (wmcore.wmid: 10 characters and
 their check characters) is treated differently from free text: it is looked
-up in the ledger (wmapp/ledger.py), the spread-spectrum keys the ledger
-recorded are tried when no --ss-key is given, and a real ID is preferred over
+up in the ledger (wmapp/ledger.py), the spread-spectrum seeds the ledger
+recorded are tried when no --ss-seed is given, and a real ID is preferred over
 a junk LSB decode or a legacy text payload. Free-text payloads (the tool's
 behaviour before --id existed) read back exactly as they always did.
 
-Every layer is checked on its own (v26): in "auto" mode extract no longer stops at the first layer that
+Every layer is checked on its own: in "auto" mode extract no longer stops at the first layer that
 yields an ID, it reads LSB, spread-spectrum, metadata and C2PA and records each one's outcome in
 ExtractResult.layers (a LayerResult per layer - found / text / none / inconclusive / skipped, never folded
 into one number). The headline fields (found, text, scheme, ...) are chosen exactly as before, so existing
@@ -20,7 +20,6 @@ callers see no change; layers are what a caller reads to learn which layers of a
 
 import os
 import shutil
-import time
 from dataclasses import dataclass, field, replace as _dc_replace
 from typing import Optional
 
@@ -50,11 +49,11 @@ class LayerResult:
     """What ONE layer found on its own. `status`:
         "found"        a well-formed watermark ID was read (wm_id set, canonical form)
         "text"         a payload was read that is not a watermark ID: a free-text payload from before --id
-                       existed - or junk (an unmarked image / a wrong key can yield a short one; this tool
+                       existed - or junk (an unmarked image / a wrong seed can yield a short one; this tool
                        cannot tell the two apart)
         "none"         the layer was checked and nothing readable was there
         "inconclusive" the layer's search ran out of time before covering its whole space (not a confirmed absence)
-        "skipped"      the layer was not checked - `note` says why (a mode, a missing key, a missing package)
+        "skipped"      the layer was not checked - `note` says why (a mode, a missing seed, a missing package)
     `note` is a short human-readable qualifier (how the mark was recovered, how many keys/frames, why skipped)."""
     layer: str                              # "lsb" | "spread" | "metadata" | "c2pa"
     status: str
@@ -102,7 +101,7 @@ class ExtractResult:
     rescaled_by: Optional[float] = None     # rescale search: the decode-time resize factor that worked
     confidence: Optional[float] = None      # rescale search only; a heuristic index, not a probability
     budget_exhausted: bool = False          # "not found" that is really "ran out of time"
-    ss_key_supplied: bool = False           # (only used for wording the not-found hint)
+    ss_seed_supplied: bool = False           # (only used for wording the not-found hint)
     rescale_tried: bool = False
     flipped: Optional[str] = None           # spread only: the copy was mirrored - "h" (left-right), "v" (top-bottom), "hv"
     regrid: Optional[tuple] = None          # spread only: (dy, dx), where the 8x8 block grid starts in the copy - set
@@ -115,7 +114,7 @@ class ExtractResult:
     record: Optional[dict] = None           # that ID's ledger record, if a ledger was consulted and knows it
     exact_match: Optional[bool] = None      # suspect file's SHA-256 == the ledger's output hash (None: unknown)
     ledger_path: Optional[str] = None       # the ledger that was consulted (None: none was)
-    keys_available: int = 0                 # spread keys the ledger offered (0 when --ss-key was given)
+    keys_available: int = 0                 # spread seeds the ledger offered (0 when --ss-seed was given)
     keys_tried: int = 0                     # ...and how many of them were actually decoded with
     ledger_error: Optional[str] = None      # the DEFAULT ledger exists but couldn't be read (extract went on without it)
     video_scan: Optional[object] = None     # video only: the VideoScanResult for the key that was used
@@ -169,24 +168,24 @@ class ExtractResult:
                 scan = self.video_scan
                 return [f"No watermark ID decoded from {scan.frames_checked} checked frame(s) of the video "
                         f"(0/{scan.frames_checked} hit) - the file may never have been stamped with "
-                        f"--invisible --invisible-mode spread, or the --ss-key/--jitter-refresh-seconds given "
+                        f"--invisible --invisible-mode spread, or the --ss-seed/--jitter-refresh-seconds given "
                         f"doesn't match what embedded it. A handful of missed frames near a real scene cut is "
                         f"expected even on a correctly-keyed video (see README, 'Invisible mark' under Video "
                         f"support) - this is 0 hits across the whole scan, not a near-miss."]
             if self.budget_exhausted or self.resync_budget_exhausted:
-                tried = (f" (reached {self.keys_tried} of {self.keys_available} ledger keys)"
+                tried = (f" (reached {self.keys_tried} of {self.keys_available} ledger seeds)"
                          if self.keys_available and not self.resync_budget_exhausted else "")
                 if self.scaled_keys_reached is not None and self.scaled_keys_reached < (self.keys_available or 0):
                     tried += (f" (the crop + resize search got through {self.scaled_keys_reached} of "
-                              f"{self.keys_available} ledger keys, newest first)")
+                              f"{self.keys_available} ledger seeds, newest first)")
                 bigger = ("--resync-budget-seconds" if self.resync_budget_exhausted else "--rescale-budget-seconds")
                 return [f"No hidden payload found before the search's time budget ran out{tried} - this is "
                         f"inconclusive, not a confirmed absence. Try again with a larger {bigger}."]
             if self.keys_available:
-                hint = (f"tried the {self.keys_tried} spread-spectrum key(s) in the ledger"
+                hint = (f"tried the {self.keys_tried} spread-spectrum seed(s) in the ledger"
                         + ("" if self.rescale_tried else "; if it was resized after stamping, try --rescale"))
-            elif not self.ss_key_supplied:
-                hint = "pass --ss-key if it was embedded with --invisible-mode spread"
+            elif not self.ss_seed_supplied:
+                hint = "pass --ss-seed if it was embedded with --invisible-mode spread"
             else:
                 hint = "if it was resized after stamping, try --rescale"
             return ["No valid hidden payload found (image may be recompressed, resized, cropped, or never "
@@ -194,7 +193,7 @@ class ExtractResult:
         if self.wm_id:
             via = _SCHEME_NAMES.get(self.scheme, self.scheme)
             if self.scheme == "spread" and self.keys_available:
-                via += ", with a key from the ledger"
+                via += ", with a seed from the ledger"
             lines = [f"Watermark ID: {wmid.display(self.wm_id)}", f"(found in the {via})"]
             if self.scheme in ("metadata", "c2pa"):
                 lines.append("(that is the weakest layer: metadata and manifests are stripped or edited by "
@@ -209,7 +208,7 @@ class ExtractResult:
             lines.append(f"(recovered after flipping the image back: this copy had been {ORIENTATION_LABELS[self.flipped]})")
         if self.regrid is not None:
             lines.append("(recovered after re-aligning to the 8x8 pixel grid the mark was stamped on: this copy looks "
-                         "cropped - a left/right trim, or an offset that is not a multiple of 8 pixels"
+                         "cropped - an offset that is not a multiple of 8 pixels (or, on a copy stamped before the lattice layout, a left/right trim)"
                          + (", and it was resized too" if self.rescaled_by is not None else "") + ")")
         if self.video_scan is not None and self.video_scan.regrid_hits:
             lines.append(f"(video: {self.video_scan.regrid_hits} of the {self.video_scan.hits} frame(s) that decoded needed the "
@@ -284,9 +283,17 @@ def _rescale_range(spec):
     return lo, hi
 
 
-def _resync(path, keys, spec, res):
+def _resync(path, keys, spec, res, plain_text=None):
     """The crop re-alignment search (wmcore/resync.py) over `keys`, if it is on: an ID or None. Runs only after the
-    plain decodes found nothing, and before the (far slower) resize search."""
+    plain decodes found no ID, and before the (far slower) resize search.
+
+    `plain_text`: what the plain decode read, if it read something that is not an ID (a free-text payload, or junk off a
+    crop). The search then has to EARN its ID over it. It tries hundreds of thousands of (stride, phase) readings of the
+    grid, and a free-text payload repeats, so now and then one of them spells a well-formed ID that is not there: on an
+    intact copy with the right key 1.3-2% of the time (measured: 3 of 150 random keys on OpenCV 4.9 and 2 of 150 on 4.14, 640x480), always at an
+    offset (often in a mirrored view) where the mark is not. A real crop or mirroring is the opposite case: the mark is
+    where the ID was read, so the correlation energy there is the strongest the copy has. So the ID is taken over the plain
+    text only if the energy at its (mirroring, offset) is at least the best any offset of the unmirrored copy reaches."""
     if not spec.resync or not keys:
         return None
     res.resync_tried = True          # NOTE: with --resync on the plain DCT decodes of MIRRORED copies are not run at all
@@ -296,6 +303,10 @@ def _resync(path, keys, spec, res):
     if match.text is None:
         res.resync_budget_exhausted = match.budget_exhausted
         return None
+    if plain_text is not None:
+        best_unmirrored = wmcore.resync.grid_shift_scores(img, match.key, "none").max()
+        if wmcore.resync.grid_shift_scores(img, match.key, match.orientation)[match.shift] < best_unmirrored:
+            return None
     res.regrid = match.shift if match.cropped else None       # a read the plain decoder could have made is not "cropped"
     res.flipped = None if match.orientation == "none" else match.orientation
     return match.text
@@ -308,17 +319,27 @@ def _resync(path, keys, spec, res):
 _SCALE_SEARCH_SHARE = 0.4
 
 
-def _resync_scaled(path, keys, spec, res):
+def _rescale_budget(spec):
+    """The ONE budget everything --rescale does to an image draws from (the scale + crop search, then the established
+    resize search, key after key). Reference seconds of wmcore/budget.py's cost model, not clock time: the same image, ledger
+    and --rescale-budget-seconds end the same way on any machine. None (the Python API) means unlimited."""
+    return wmcore.Budget(spec.rescale_budget_seconds)
+
+
+def _resync_scaled(path, keys, spec, res, budget):
     """The scale + crop re-alignment search (wmcore/resync.py), for --rescale with resync on: (ID or None,
     ran_out_of_time). It reads an ID from a resized copy whether or not it was also cropped, and reads nothing
     else (free-text payloads stay with the established search, which runs next when this finds nothing). The one
-    thing the established search reports that this does not is its heuristic `confidence` figure."""
+    thing the established search reports that this does not is its heuristic `confidence` figure. It may spend
+    _SCALE_SEARCH_SHARE of the rescale budget at most, and what it spends is gone from `budget` for the search after it."""
     if not spec.resync or not keys:
         return None, False
     res.resync_tried = True
     img = wmcore.load_image(path).convert("RGB")
+    limit = spec.rescale_budget_seconds
     match = wmcore.find_spread_spectrum_id_resync_scaled(
-        img, keys, scale_range=_rescale_range(spec), max_seconds=spec.rescale_budget_seconds * _SCALE_SEARCH_SHARE)
+        img, keys, scale_range=_rescale_range(spec),
+        max_seconds=budget.child(None if limit is None else limit * _SCALE_SEARCH_SHARE))
     if match.text is None:
         if match.budget_exhausted:
             res.scaled_keys_reached = match.keys_reached
@@ -329,29 +350,28 @@ def _resync_scaled(path, keys, spec, res):
 
 
 def _spread_with_given_key(path, spec, res):
-    """The single-key decode --ss-key has always meant (plain, or with the resize search), now also
+    """The single-key decode --ss-seed has always meant (plain, or with the resize search), now also
     undoing a mirroring (left-right / top-bottom / both) - IDs only for the mirrored orientations, see
     wmcore/orient.py. With --rescale, the mirrored orientations are checked first (they cost a few block DCTs,
     against the search's seconds) and the resize search then runs exactly as before on the image as given:
     a copy that was mirrored AND resized is not searched (measured, bench/results/P3-NOTES.md)."""
     if spec.rescale:
         if not spec.resync:
-            mirrored = extract_spread_spectrum_oriented(path, spec.ss_key, max_length=spec.max_length,
+            mirrored = extract_spread_spectrum_oriented(path, spec.ss_seed, max_length=spec.max_length,
                                                         orientations=("h", "v", "hv"))
             if mirrored.text is not None:
                 res.flipped = mirrored.orientation
                 return mirrored.text
-        cropped = _resync(path, [spec.ss_key], spec, res)
+        cropped = _resync(path, [spec.ss_seed], spec, res)
         if cropped is not None:
             return cropped
-        t0 = time.monotonic()
-        scaled, scaled_out_of_time = _resync_scaled(path, [spec.ss_key], spec, res)
+        budget = _rescale_budget(spec)
+        scaled, scaled_out_of_time = _resync_scaled(path, [spec.ss_seed], spec, res, budget)
         if scaled is not None:
             res.rescale_tried = True
             return scaled
         match = extract_spread_spectrum_rescaled(
-            path, spec.ss_key, max_length=spec.max_length, scale_range=_rescale_range(spec),
-            max_seconds=max(0.0, spec.rescale_budget_seconds - (time.monotonic() - t0)),
+            path, spec.ss_seed, max_length=spec.max_length, scale_range=_rescale_range(spec), max_seconds=budget,
         )
         res.budget_exhausted, res.rescale_tried = match.budget_exhausted or scaled_out_of_time, True
         if match.text is not None:
@@ -359,7 +379,7 @@ def _spread_with_given_key(path, spec, res):
             if abs(match.factor - 1.0) > 1e-9:
                 res.rescaled_by = match.factor
         return match.text
-    found = extract_spread_spectrum_oriented(path, spec.ss_key, max_length=spec.max_length,
+    found = extract_spread_spectrum_oriented(path, spec.ss_seed, max_length=spec.max_length,
                                              orientations=("none",) if spec.resync else ORIENTATIONS)
     if found.text is not None and found.orientation != "none":
         res.flipped = found.orientation
@@ -367,10 +387,10 @@ def _spread_with_given_key(path, spec, res):
     # payload, or the junk the plain text decoder now and then returns on a crop (measured: 7 of 724 runs of a cropped
     # stamp) - still gets the crop search, which reads IDs only. If it finds none, the plain read is returned as it
     # was, so a free-text payload on an intact image comes back unchanged (it only costs the search, bounded by
-    # --resync-budget-seconds). Before this, any plain text at all skipped the search and the real ID of a cropped copy
-    # went unread, silently.
+    # --resync-budget-seconds). Against a plain text the search's ID has to be where the mark really is (see _resync):
+    # without that, the search read a made-up ID over a correct free-text payload for 1.3-2% of random keys.
     if found.text is None or (spec.resync and not wmid.parse(found.text)):
-        cropped = _resync(path, [spec.ss_key], spec, res)
+        cropped = _resync(path, [spec.ss_seed], spec, res, plain_text=found.text)
         if cropped is not None:
             return cropped
     return found.text
@@ -378,10 +398,10 @@ def _spread_with_given_key(path, spec, res):
 
 def _spread_with_ledger_keys(path, keys, spec, res):
     """Try every key the ledger recorded, newest first, accepting only a well-formed watermark ID (a
-    wrong key can decode junk - or, roughly one time in four (a bit more for an ID), the right payload; the ID's check
+    wrong seed can decode junk - or, roughly one time in four (a bit more for an ID), the right payload; the ID's check
     characters are what tells them apart). Plain decodes share one DCT of the image, so this is cheap
     even for a long ledger; with --rescale the resize search then runs key by key against ONE shared
-    time budget, so a long ledger can end in 'inconclusive' rather than run for hours."""
+    budget (reference seconds, not the clock), so a long ledger can end in 'inconclusive' rather than run for hours."""
     res.keys_available = len(keys)
     # With --resync on, only the unmirrored plain pass runs here (one DCT, and the only pass that can read a free-text
     # payload). Mirrored copies are left to the resync search below, which covers every mirroring for every key in one
@@ -403,19 +423,17 @@ def _spread_with_ledger_keys(path, keys, spec, res):
     scale_range = _rescale_range(spec)
     res.rescale_tried = True
     res.keys_tried = 0
-    t0 = time.monotonic()
-    scaled, scaled_out_of_time = _resync_scaled(path, keys, spec, res)
+    budget = _rescale_budget(spec)
+    scaled, scaled_out_of_time = _resync_scaled(path, keys, spec, res, budget)
     if scaled is not None:
         return scaled
-    deadline = t0 + spec.rescale_budget_seconds
     for key in keys:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if budget.exhausted():
             res.budget_exhausted = True
             break
         # IDs only: this loop accepts nothing else, so a junk text hit must not be able to end a key's search early.
         match = extract_spread_spectrum_rescaled(path, key, max_length=spec.max_length, scale_range=scale_range,
-                                                 max_seconds=remaining, decoder=wmcore.find_spread_spectrum_id)
+                                                 max_seconds=budget, decoder=wmcore.find_spread_spectrum_id)
         res.keys_tried += 1
         if match.text is not None and wmid.parse(match.text):
             res.confidence = match.confidence
@@ -456,7 +474,7 @@ def _spread_layer(text, res, *, from_ledger, resize_skipped):
     if res.rescaled_by is not None:
         bits.append(f"recovered after resampling the image by x{res.rescaled_by:.4f}")
     if from_ledger and res.keys_available:
-        bits.append(f"{res.keys_tried} of {res.keys_available} ledger key(s) tried")
+        bits.append(f"{res.keys_tried} of {res.keys_available} ledger seed(s) tried")
     if resize_skipped:
         bits.append("resize search skipped: the LSB layer read the ID, and a resize destroys an LSB mark")
     note = "; ".join(bits) or None
@@ -467,7 +485,7 @@ def _spread_layer(text, res, *, from_ledger, resize_skipped):
 
 def _no_spread_reason(spec, keys):
     return ("--mode lsb looks only at the LSB mark" if spec.mode == "lsb"
-            else "needs a key: pass --ss-key, or use a ledger that has recorded spread-spectrum keys")
+            else "needs a seed: pass --ss-seed, or use a ledger that has recorded spread-spectrum seeds")
 
 
 def _extract_video(path, spec, ledger, ledger_error):
@@ -475,11 +493,11 @@ def _extract_video(path, spec, ledger, ledger_error):
     mark (video.scan_invisible - every frame, not just the first hit, see its docstring) or the C2PA
     manifest - there is no LSB layer (never survives re-encoding) and no file-format metadata layer
     for video the way EXIF/PNG text give images one."""
-    keys = [spec.ss_key] if spec.ss_key is not None else (ledger.spread_keys() if ledger else [])
+    keys = [spec.ss_seed] if spec.ss_seed is not None else (ledger.spread_keys() if ledger else [])
     if spec.mode == "spread" and not keys:
-        raise SpecError("--mode spread requires --ss-key (or a ledger that has recorded spread-spectrum keys)")
+        raise SpecError("--mode spread requires --ss-seed (or a ledger that has recorded spread-spectrum seeds)")
 
-    res = ExtractResult(found=False, ss_key_supplied=spec.ss_key is not None,
+    res = ExtractResult(found=False, ss_seed_supplied=spec.ss_seed is not None,
                         ledger_path=ledger.path if ledger else None, ledger_error=ledger_error,
                         show_layers=spec.layers)
     res.keys_available = len(keys)
@@ -532,16 +550,17 @@ def extract(path, spec=None, **options):
     """Look for a hidden payload in `path`.
 
         wmapp.extract("out.png")                                   # LSB
-        wmapp.extract("out.jpg", mode="spread", ss_key=20260918)   # spread-spectrum only
-        wmapp.extract("small.jpg", mode="spread", ss_key=20260918, rescale=True)  # ...and search for a resize
+        wmapp.extract("out.jpg", mode="spread", ss_seed=20260918)   # spread-spectrum only
+        wmapp.extract("small.jpg", mode="spread", ss_seed=20260918, rescale=True)  # ...and search for a resize
         wmapp.extract("suspect.jpg")                               # a file stamped with --id: ID + ledger record
-        wmapp.extract("suspect.mp4", ss_key=20260918)              # video: scans every frame, see video_scan
+        wmapp.extract("suspect.mp4", ss_seed=20260918)              # video: scans every frame, see video_scan
 
     mode="auto" (the default) tries LSB first and only falls through to spread-spectrum if LSB
-    found nothing - or found something that isn't a watermark ID, since the LSB decoder can return
-    a short junk "payload" from an image that carries no LSB mark at all (see bench/README.md,
-    "false positives") and an ID's check characters are how that junk is told from a real mark.
-    The key is --ss-key if given, else each key in the ledger. Only in auto mode, if no pixel
+    found nothing - or found something that isn't a watermark ID: that may be a real free-text payload, or junk (the LSB
+    decoder used to return a short junk "payload" from most images that carry no LSB mark at all; it now
+    needs two identical copies, bench/results/LSB-JUNK-NOTES.md, but the spread text decoder still can),
+    and an ID's check characters are how junk is told from a real mark.
+    The seed is --ss-seed if given, else each seed in the ledger. Only in auto mode, if no pixel
     layer produced an ID, the file's metadata and C2PA manifest are checked for one too. Pass
     mode="spread" (or "lsb") when you know which kind of mark you embedded. For a video, LSB and
     metadata don't apply (see _extract_video) - only spread and c2pa are tried, and a "found" via
@@ -554,7 +573,7 @@ def extract(path, spec=None, **options):
 
     Returns an ExtractResult (found/text/scheme/...); `not result.found` is a
     normal outcome, not an error. Raises SpecError only for a request that
-    can't make sense (mode="spread" with neither a key nor a ledger that has any, a bad rescale range)."""
+    can't make sense (mode="spread" with neither a seed nor a ledger that has any, a bad rescale range)."""
     if isinstance(spec, ExtractSpec):
         spec = spec.replace(**options) if options else spec
     else:
@@ -567,11 +586,11 @@ def extract(path, spec=None, **options):
     if os.path.splitext(path)[1].lower() in wmcore.VIDEO_EXTS:
         return _extract_video(path, spec, ledger, ledger_error)
 
-    keys = [spec.ss_key] if spec.ss_key is not None else (ledger.spread_keys() if ledger else [])
+    keys = [spec.ss_seed] if spec.ss_seed is not None else (ledger.spread_keys() if ledger else [])
     if spec.mode == "spread" and not keys:
-        raise SpecError("--mode spread requires --ss-key (or a ledger that has recorded spread-spectrum keys)")
+        raise SpecError("--mode spread requires --ss-seed (or a ledger that has recorded spread-spectrum seeds)")
 
-    res = ExtractResult(found=False, ss_key_supplied=spec.ss_key is not None,
+    res = ExtractResult(found=False, ss_seed_supplied=spec.ss_seed is not None,
                         ledger_path=ledger.path if ledger else None, ledger_error=ledger_error,
                         show_layers=spec.layers)
     text = scheme = None
@@ -593,9 +612,9 @@ def extract(path, spec=None, **options):
         # a "not found". The FLIP search still runs: a top-bottom flip does not destroy an LSB mark (measured).
         resize_skipped = bool(spec.rescale) and have_id
         run_spec = spec.replace(rescale=False) if resize_skipped else spec
-        spread_text = (_spread_with_given_key(path, run_spec, res) if spec.ss_key is not None
+        spread_text = (_spread_with_given_key(path, run_spec, res) if spec.ss_seed is not None
                        else _spread_with_ledger_keys(path, keys, run_spec, res))
-        spread_layer = _spread_layer(spread_text, res, from_ledger=spec.ss_key is None, resize_skipped=resize_skipped)
+        spread_layer = _spread_layer(spread_text, res, from_ledger=spec.ss_seed is None, resize_skipped=resize_skipped)
         # A spread result replaces an LSB one only if there was no LSB one, or the spread one is a real ID
         # (legacy behaviour: an LSB text is never overridden by a non-ID spread text) - and never an LSB ID.
         if spread_text is not None and not have_id and (text is None or wmid.parse(spread_text)):

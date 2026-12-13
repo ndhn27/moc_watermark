@@ -17,7 +17,7 @@ Two constraints shape how code is organized across these submodules:
 """
 
 from . import adaptive, blend, imageio, invisible, metadata, orient, primitives, rescale, resync, spread, visible, wmid
-from .adaptive import AdaptiveTracker, _get_face_cascade, build_ink_map, compute_sensitivity_map
+from .adaptive import AdaptiveTracker, build_ink_map, compute_sensitivity_map, face_detector_note
 from .blend import blend_arrays, composite, watermark_layer_to_arrays
 from .imageio import load_image
 from .invisible import embed_invisible
@@ -28,20 +28,23 @@ from .orient import (
     find_spread_spectrum_id_oriented,
     find_spread_spectrum_payload_or_id_oriented,
 )
-from .metadata import save_with_metadata
+from .metadata import icc_color_space, save_with_metadata
 from .primitives import (
     DEFAULT_FONT_PATHS,
     FLATTEN_BACKGROUND,
     IMAGE_EXTS,
     OPAQUE_ONLY_EXTS,
     VIDEO_EXTS,
+    PayloadError,
     derive_seed,
+    derive_segment_key,
     drops_alpha,
     flatten_alpha,
     has_transparency,
     load_font,
     text_to_bits,
 )
+from .budget import Budget, as_budget
 from .resync import (
     DEFAULT_RESYNC_BUDGET_SECONDS,
     ResyncMatch,
@@ -75,6 +78,7 @@ from .spread import (
     _ss_pn_vector,
     _ycbcr_to_rgb,
     embed_spread_spectrum,
+    spread_spectrum_block_strengths,
     ID_PERIOD_BITS,
     find_spread_spectrum_id,
     find_spread_spectrum_payload,
@@ -89,20 +93,22 @@ _text_to_bits = text_to_bits
 
 __all__ = [
     "adaptive", "blend", "imageio", "load_image", "invisible", "metadata", "orient", "primitives", "rescale", "resync", "spread", "visible", "wmid",
+    "Budget", "as_budget", "budget",
     "DEFAULT_RESYNC_BUDGET_SECONDS", "ResyncMatch", "ScaledMatch", "find_spread_spectrum_id_resync",
     "find_spread_spectrum_id_resync_scaled",
-    "DEFAULT_FONT_PATHS", "VIDEO_EXTS", "IMAGE_EXTS", "load_font", "derive_seed", "text_to_bits",
+    "DEFAULT_FONT_PATHS", "VIDEO_EXTS", "IMAGE_EXTS", "load_font", "derive_seed", "derive_segment_key", "text_to_bits", "PayloadError",
     "OPAQUE_ONLY_EXTS", "FLATTEN_BACKGROUND", "drops_alpha", "has_transparency", "flatten_alpha",
     "blend_arrays", "composite", "watermark_layer_to_arrays",
     "create_watermark_layer",
-    "compute_sensitivity_map", "build_ink_map", "AdaptiveTracker",
+    "compute_sensitivity_map", "build_ink_map", "AdaptiveTracker", "face_detector_note",
     "embed_invisible",
-    "embed_spread_spectrum", "spread_spectrum_block_correlations", "spread_spectrum_block_correlations_multi",
+    "embed_spread_spectrum", "spread_spectrum_block_strengths", "spread_spectrum_block_correlations",
+    "spread_spectrum_block_correlations_multi",
     "find_spread_spectrum_payload", "find_spread_spectrum_id", "find_spread_spectrum_payload_or_id", "ID_PERIOD_BITS",
     "DEFAULT_SS_ALPHA", "DEFAULT_SS_ALPHA_VIDEO", "SS_BLOCK", "SS_COEFF_POSITIONS",
     "find_spread_spectrum_payload_rescaled", "SS_RESCALE_RANGE", "RescaleMatch",
     "DEFAULT_RESCALE_BUDGET_SECONDS",
     "ORIENTATIONS", "ORIENTATION_LABELS", "OrientedMatch",
     "find_spread_spectrum_id_oriented", "find_spread_spectrum_payload_or_id_oriented",
-    "save_with_metadata",
+    "save_with_metadata", "icc_color_space",
 ]

@@ -62,7 +62,7 @@ test('controls(): schema order, minus page-covered, video-only and server-local 
   for (const covered of WmServer.PAGE_COVERED) assert.ok(!names.includes(covered), covered);
   assert.ok(!names.includes('use_shared_memory') && !names.includes('jitter_refresh_seconds'));
   for (const local of ['font_path', 'c2pa_cert', 'c2pa_key', 'face_cascade', 'adaptive_preview']) assert.ok(!names.includes(local), local);
-  for (const wanted of ['blend', 'ink', 'invisible', 'invisible_mode', 'ss_key', 'author', 'adaptive', 'seed', 'stamp_id', 'grid_id']) assert.ok(names.includes(wanted), wanted);
+  for (const wanted of ['blend', 'ink', 'invisible', 'invisible_mode', 'ss_seed', 'author', 'adaptive', 'seed', 'stamp_id', 'grid_id']) assert.ok(names.includes(wanted), wanted);
   assert.ok(!names.includes('id_value') && !names.includes('ledger'), 'an explicit ID names one file; the ledger is the server\'s');
   assert.ok(names.indexOf('blend') < names.indexOf('invisible'));
 });
@@ -76,16 +76,16 @@ test('controls() hides C2PA when this install cannot sign', async () => {
 
 test('visible()/cleanExtras(): dependent options only count when their requirements hold', async () => {
   const info = await WmServer.detect(SERVER);
-  const ss = info.watermark.find((o) => o.name === 'ss_key');
+  const ss = info.watermark.find((o) => o.name === 'ss_seed');
   assert.equal(WmServer.visible(ss, { invisible: false, invisible_mode: 'spread' }), false);
   assert.equal(WmServer.visible(ss, { invisible: true, invisible_mode: 'lsb' }), false);
   assert.equal(WmServer.visible(ss, { invisible: true, invisible_mode: 'spread' }), true);
 
-  const raw = { blend: 'multiply', ink: '0.3', invisible: false, invisible_mode: 'spread', ss_key: '99', author: '', seed: '7', adaptive: false };
-  assert.deepEqual({ ...WmServer.cleanExtras(info, raw) }, { blend: 'multiply', ink: 0.3, seed: 7 });   // ss_key dropped (invisible off), author empty
+  const raw = { blend: 'multiply', ink: '0.3', invisible: false, invisible_mode: 'spread', ss_seed: '99', author: '', seed: '7', adaptive: false };
+  assert.deepEqual({ ...WmServer.cleanExtras(info, raw) }, { blend: 'multiply', ink: 0.3, seed: 7 });   // ss_seed dropped (invisible off), author empty
   const on = { ...raw, invisible: true };
   assert.deepEqual({ ...WmServer.cleanExtras(info, on) },
-    { blend: 'multiply', ink: 0.3, seed: 7, invisible: true, invisible_mode: 'spread', ss_key: 99 });
+    { blend: 'multiply', ink: 0.3, seed: 7, invisible: true, invisible_mode: 'spread', ss_seed: 99 });
 });
 
 test('watermark() round-trips an image through the server and reports notes/keys', async () => {
@@ -98,8 +98,8 @@ test('watermark() round-trips an image through the server and reports notes/keys
   assert.ok(blob.size > 1000);
   assert.equal(meta.kind, 'image');
   assert.equal(meta.width, 400);
-  assert.ok(Number.isInteger(meta.ss_key), 'a spread mark without a key gets one generated and returned');
-  assert.ok(meta.notes.some((n) => n.code === 'ss_key_generated'));
+  assert.ok(Number.isInteger(meta.ss_seed), 'a spread mark without a key gets one generated and returned');
+  assert.ok(meta.notes.some((n) => n.code === 'ss_seed_generated'));
 });
 
 test('watermark() turns server errors into Errors carrying the server message', async () => {

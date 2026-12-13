@@ -10,6 +10,7 @@
 # other line is what pip resolved on 2026-10-21 when those four were installed first (Python 3.12.3, Linux x86_64).
 # There are no hashes. To regenerate: new venv, install those four pins, `pip install -r requirements-dev.txt`,
 # `pip freeze`, run `pytest tests/`, and only then replace this file.
+# (The suite has also been run with OpenCV 5.1.0.95 in place of 4.14.0.94; see requirements.txt.)
 
 # --- needed to run the tool ---------------------------------------------------------------------------------
 Pillow==13.0.0

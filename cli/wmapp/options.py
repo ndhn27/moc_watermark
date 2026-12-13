@@ -22,7 +22,7 @@ Options carry a few flags beyond type/default/help:
   role="run"   orchestration (--batch, --workers): CLI/run-level, not part of a
                watermark request, so not in WatermarkSpec or the JSON API.
   requires     ((name, value), ...): the option only matters when those other options
-               have those values (ss_key only with invisible=True and invisible_mode
+               have those values (ss_seed only with invisible=True and invisible_mode
                "spread"). Purely a hint for UIs - the pipeline ignores an irrelevant
                option - but it lets the web page show/hide controls from the schema.
   local=True   the value names a path on the machine running the code (font,
@@ -35,6 +35,7 @@ Options carry a few flags beyond type/default/help:
                --help text already documented.
 """
 
+import argparse
 import math
 from dataclasses import dataclass, field, fields, make_dataclass, replace as _dc_replace
 from typing import Any, Optional
@@ -64,6 +65,7 @@ class Option:
     role: str = "spec"              # "spec" | "run"
     metavar: Optional[tuple] = None
     requires: tuple = ()            # ((option, value), ...) - only meaningful when all hold (UI hint)
+    aliases: tuple = ()             # former names, still accepted as input (kwargs, JSON/HTTP, CLI flag); never output
 
     @property
     def cli_flag(self):
@@ -197,7 +199,7 @@ OPTIONS = (
         help=(
             "Also embed a hidden backup mark; see --invisible-mode for which kind. For "
             "video this only supports --invisible-mode spread (lsb can't survive "
-            "re-encoding), embedded per-frame with its own key rotation - see README."
+            "re-encoding), embedded per-frame with its own seed rotation - see README."
         ),
         group="invisible", scope=("image", "video"),
     ),
@@ -211,11 +213,11 @@ OPTIONS = (
         "invisible_mode", "choice", "lsb",
         help=(
             "Which hidden-mark scheme --invisible uses (default: lsb). 'lsb' is the "
-            "original least-significant-bit mark: fast, needs no key, but destroyed by "
+            "original least-significant-bit mark: fast, needs no seed, but destroyed by "
             "any recompression, resize, or format change - save as PNG; images only, "
             "video ignores --invisible entirely with 'lsb' (see --invisible-mode spread). "
             "'spread' is a block-DCT spread-spectrum mark that survives ordinary JPEG/H.264 "
-            "recompression and a block-aligned crop, at the cost of needing --ss-key (or "
+            "recompression and a block-aligned crop, at the cost of needing --ss-seed (or "
             "having one generated and printed for you) to read it back later, being "
             "slower, and needing a reasonably large image/frame - see README for the full "
             "tradeoffs. The only mode video supports."
@@ -224,30 +226,33 @@ OPTIONS = (
         requires=(("invisible", True),),
     ),
     Option(
-        "ss_key", "int", None,
+        "ss_seed", "int", None,
         help=(
-            "Key for --invisible-mode spread (an arbitrary integer). Reusing it lets you "
-            "decode the mark later with extract_invisible.py --ss-key; omit it and one is "
-            "generated and printed for you to save. Plays the same reproducibility role "
-            "--seed plays for jitter - but unlike --seed, it is NOT a "
-            "secrecy/access-control mechanism: a wrong guess has roughly a 1-in-4 "
-            "measured chance of still decoding the payload (a bit more for --id "
-            "payloads). See README. For video, this is the BASE key: the actual "
-            "per-frame key rotates from it every --jitter-refresh-seconds, same idea as "
-            "the visible grid's jitter."
+            "Seed for --invisible-mode spread (an arbitrary integer; formerly --ss-key, still accepted). It is "
+            "NOT a secret key and protects nothing: it only picks one of 65,536 possible spreading patterns, and "
+            "a wrong seed still reads the mark - measured on real photos, a random wrong seed read the real ID "
+            "15-27% of the time on small pictures and 38-41% on ~1 MP ones, still about a quarter after a mild "
+            "JPEG or resize (about 1 time in 4 for a text payload). Anyone can read, copy or strip the mark without it. What it is for: reusing the same "
+            "seed lets you decode later with extract_invisible.py --ss-seed; omit it and one is generated and "
+            "printed for you to save (shared by every file of a --batch run). Plays the same reproducibility "
+            "role --seed plays for jitter. See README. For video, this is the BASE seed: the actual per-frame "
+            "seed rotates from it every --jitter-refresh-seconds, same idea as the visible grid's jitter."
         ),
         group="invisible", scope=("image", "video"),
         requires=(("invisible", True), ("invisible_mode", "spread")),
+        aliases=("ss_key",),
     ),
     Option(
         "ss_alpha", "float", None,
         help=(
-            f"Embedding strength for --invisible-mode spread (default: "
+            f"Strength CEILING for --invisible-mode spread (default: "
             f"{wmcore.DEFAULT_SS_ALPHA} for images, {wmcore.DEFAULT_SS_ALPHA_VIDEO} for "
             f"video - video needs more to survive real H.264 re-encoding at a normal "
-            f"quality; see bench/results/P4-NOTES.md). Higher survives more aggressive "
-            f"recompression and busier/noisier images at the cost of a small but real "
-            f"visual imprint; lower is more invisible but more fragile."
+            f"quality; see bench/results/P4-NOTES.md). The mark is written at this strength only "
+            f"in busy blocks that hide it; smooth blocks get a fraction of it and saturated "
+            f"white/black blocks none (bench/results/VISIBILITY-NOTES.md). Higher survives more "
+            f"aggressive recompression at the cost of a more visible imprint, mostly on smooth "
+            f"areas; lower is more invisible but more fragile."
         ),
         min=0.01, max=100, group="invisible", scope=("image", "video"),
         requires=(("invisible", True), ("invisible_mode", "spread")),
@@ -256,12 +261,12 @@ OPTIONS = (
         "stamp_id", "bool", False,
         help=(
             "Stamp this output with a short random watermark ID and record it - which file, "
-            "when, the key, the settings, and the hash of the finished output - in the ledger "
+            "when, the spread seed, the settings, and the hash of the finished output - in the ledger "
             "(~/.watermark-tool/ledger.sqlite3 unless --ledger says otherwise). The same ID goes "
             "into every layer that can carry it: the hidden mark instead of the long text (with "
             "--invisible), image metadata, the C2PA manifest (with --c2pa) and, with --grid-id, "
             "the visible grid. One `extract` on a suspect copy then returns the ID and its "
-            "ledger record with no key to remember (the ledger's recorded keys are tried), and "
+            "ledger record with no seed to remember (the ledger's recorded seeds are tried), and "
             "the ID's check characters let a decoder reject junk. It is not a proof: anyone who "
             "can read an ID can copy it into another file (see README, 'Watermark ID & ledger')."
         ),
@@ -291,7 +296,7 @@ OPTIONS = (
         "ledger", "str", None,
         help=(
             "Ledger file for --id (created if missing, mode 0600 - it stores spread-spectrum "
-            "keys). Default: $WATERMARK_TOOL_LEDGER, else ~/.watermark-tool/ledger.sqlite3."
+            "seeds). Default: $WATERMARK_TOOL_LEDGER, else ~/.watermark-tool/ledger.sqlite3."
         ),
         local=True, group="id", requires=(("stamp_id", True),),
     ),
@@ -338,8 +343,8 @@ OPTIONS = (
     Option(
         "face_cascade", "str", None,
         help=(
-            "Path to a custom Haar cascade XML for face detection (default: the "
-            "frontal-face model bundled with opencv)"
+            "Path to a custom face-detection model: a YuNet-format .onnx file or a Haar cascade XML "
+            "(default: the YuNet model bundled in cli/wmcore/models)"
         ),
         local=True, group="adaptive",
         requires=(("adaptive", True),),
@@ -471,29 +476,31 @@ EXTRACT_OPTIONS = (
         "mode", "choice", "auto",
         help=(
             "Which invisible-mark format to look for. 'auto' (default) tries LSB first, "
-            "then spread-spectrum if a key is available (--ss-key, or the keys in the "
+            "then spread-spectrum if a seed is available (--ss-seed, or the seeds in the "
             "ledger) and LSB found nothing or found something that isn't a watermark ID, "
             "then - only in auto - the ID in the file's metadata and C2PA manifest. This "
             "matches --invisible-mode lsb being watermark.py's own default, while still "
-            "working automatically against a spread-spectrum mark once a key is known."
+            "working automatically against a spread-spectrum mark once a seed is known."
         ),
         choices=("lsb", "spread", "auto"),
     ),
     Option(
-        "ss_key", "int", None,
+        "ss_seed", "int", None,
         help=(
-            "Key for a spread-spectrum mark (enables trying it in --mode auto too). Must "
-            "match the --ss-key used to embed it. Optional when the ledger has keys: "
-            "--mode spread then tries each recorded key, newest first."
+            "Seed of a spread-spectrum mark (enables trying it in --mode auto too); formerly --ss-key, still "
+            "accepted. Should match the --ss-seed used to embed it - but a different seed can still read the "
+            "mark (see --ss-seed), so a successful read does not show you used the right one. Optional when "
+            "the ledger has seeds: --mode spread then tries each recorded seed, newest first."
         ),
+        aliases=("ss_key",),
     ),
     Option(
         "jitter_refresh_seconds", "float", 4.0,
         help=(
             "Video only: must match the --jitter-refresh-seconds used to embed the "
             "invisible mark (default: 4.0, its own default too) - it decides where the "
-            "per-frame key derived from --ss-key changes. Not a secret, unlike --ss-key "
-            "itself, but has to agree for the segment math to land on the same key."
+            "per-frame seed derived from --ss-seed changes. Not a secret either, but it has "
+            "to agree for the segment math to land on the same seed."
         ),
         min=0, group="video", scope=("video",),
     ),
@@ -501,7 +508,7 @@ EXTRACT_OPTIONS = (
         "ledger", "str", None,
         help=(
             "Ledger file to look a found watermark ID up in, and to take spread-spectrum "
-            "keys from when --ss-key isn't given. Default: $WATERMARK_TOOL_LEDGER, else "
+            "seeds from when --ss-seed isn't given. Default: $WATERMARK_TOOL_LEDGER, else "
             "~/.watermark-tool/ledger.sqlite3 - used only if it already exists (extract "
             "never creates one)."
         ),
@@ -509,7 +516,7 @@ EXTRACT_OPTIONS = (
     ),
     Option(
         "use_ledger", "bool", True,
-        help="Don't consult any ledger: no ID lookup, no recorded keys tried",
+        help="Don't consult any ledger: no ID lookup, no recorded seeds tried",
         flag="--no-ledger", negate=True,
     ),
     Option(
@@ -556,7 +563,7 @@ EXTRACT_OPTIONS = (
             "if the copy had been CROPPED: re-find where the 8x8 block grid it was stamped on starts "
             "(a screenshot trimmed to the picture almost never starts on a multiple of 8 pixels) and how the "
             "rows line up (trimming the left or right edge changes the row length), also for a mirrored copy. "
-            "Cheap (tens of ms per key; for a video it runs on every frame the plain decode misses, unmirrored only). "
+            "Cheap (tens of ms per seed; for a video it runs on every frame the plain decode misses, unmirrored only). "
             "Also covers mirrored copies (the plain mirrored decodes are skipped while it is on) and, with --rescale, "
             "a copy that was cropped AND resized. IDs only. Pass --no-resync to skip it."
         ),
@@ -565,18 +572,23 @@ EXTRACT_OPTIONS = (
     Option(
         "resync_budget_seconds", "float", wmcore.DEFAULT_RESYNC_BUDGET_SECONDS,
         help=(
-            f"Wall-clock budget for the crop re-alignment search (default: "
-            f"{wmcore.DEFAULT_RESYNC_BUDGET_SECONDS:g}s). It only matters with a very long ledger or a huge "
-            f"image; running out turns a real mark into 'inconclusive', never into a wrong ID."
+            f"Budget for the crop re-alignment search, in reference seconds (default: "
+            f"{wmcore.DEFAULT_RESYNC_BUDGET_SECONDS:g}). Reference seconds are counted from a fixed cost model, "
+            f"not the clock, so the same image and ledger end the same way on any machine (about one real second "
+            f"on a plain single-core cloud container; a faster computer just finishes sooner). It only matters with "
+            f"a very long ledger or a huge image; running out turns a real mark into 'inconclusive', never into "
+            f"a wrong ID."
         ),
     ),
     Option(
         "rescale_budget_seconds", "float", wmcore.DEFAULT_RESCALE_BUDGET_SECONDS,
         help=(
-            f"Wall-clock budget for --rescale's search (default: "
-            f"{wmcore.DEFAULT_RESCALE_BUDGET_SECONDS:g}s). Pass a negative number or 0 for "
-            f"effectively no search, or a very large value / use the Python API with "
-            f"max_seconds=None to search exhaustively regardless of how long it takes. "
+            f"Budget for --rescale's search, in reference seconds (default: "
+            f"{wmcore.DEFAULT_RESCALE_BUDGET_SECONDS:g}): counted from a fixed cost model, not the "
+            f"clock, so the same image and ledger end the same way on any machine (about one real second "
+            f"on a plain single-core cloud container; a faster computer just finishes sooner). Pass a "
+            f"negative number or 0 for effectively no search, or a very large value / use the Python API "
+            f"with max_seconds=None to search exhaustively regardless of how long it takes. "
             f"Hitting the budget can only turn a real mark into a 'not found' - it never "
             f"accepts a weaker result."
         ),
@@ -646,7 +658,22 @@ def check_value(opt, value):
 # Typed request objects
 # ---------------------------------------------------------------------------
 
+def _resolve_aliases(data, alias_map):
+    """`data` with former option names replaced by the current ones (ss_key -> ss_seed). Giving both is an error: it
+    is a typo or a half-finished migration, and silently preferring one could change what gets embedded."""
+    if not any(k in alias_map for k in data):
+        return data
+    out = dict(data)
+    for old, new in alias_map.items():
+        if old in out:
+            if new in out:
+                raise SpecError(f"{old} is the former name of {new}: give only {new}")
+            out[new] = out.pop(old)
+    return out
+
+
 def _make_spec_class(clsname, options, by_name, doc):
+    alias_map = {a: o.name for o in options for a in o.aliases}
     flds = []
     for o in options:
         flds.append((o.name, Any) if o.required else (o.name, Any, field(default=o.default)))
@@ -661,6 +688,7 @@ def _make_spec_class(clsname, options, by_name, doc):
         errors - a typo like "blnd" must not silently fall back to a default.
         With allow_local=False (what the HTTP adapter uses) any option that
         names a path on this machine is refused."""
+        data = _resolve_aliases(data, alias_map)
         unknown = sorted(set(data) - set(by_name))
         if unknown:
             raise SpecError("unknown option(s): " + ", ".join(unknown))
@@ -685,6 +713,14 @@ def _make_spec_class(clsname, options, by_name, doc):
           "replace": replace, "__doc__": doc, "OPTIONS": tuple(options)}
     cls = make_dataclass(clsname, flds, namespace=ns)
     cls.__module__ = __name__  # so instances pickle by reference (batch workers, tests)
+    if alias_map:
+        generated_init = cls.__init__
+
+        def __init__(self, *args, **kwargs):
+            generated_init(self, *args, **_resolve_aliases(kwargs, alias_map))
+
+        __init__.__doc__ = generated_init.__doc__
+        cls.__init__ = __init__
     return cls
 
 
@@ -721,6 +757,10 @@ def add_arguments(parser, options):
         if o.required:
             kw["required"] = True
         parser.add_argument(o.cli_flag, **kw)
+        for alias in o.aliases:       # the former flag: accepted, not shown in --help
+            hidden = {k: v for k, v in kw.items() if k not in ("help", "default", "required")}
+            parser.add_argument("--" + alias.replace("_", "-"), help=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                                **hidden)
 
 
 def spec_from_namespace(cls, ns):

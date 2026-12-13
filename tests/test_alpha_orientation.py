@@ -1,4 +1,4 @@
-"""Two P1 bugs found in an external review of v31, kept fixed here:
+"""Two bugs, kept fixed here:
 
 1. Transparency: multiply/overlay, the LSB mark and the spread-spectrum mark all worked on RGB and converted
    back with Image.convert("RGBA"), which makes every pixel opaque - a transparent PNG came out opaque.
@@ -162,7 +162,7 @@ def test_hidden_marks_still_read_back_from_a_transparent_png(tmp_path):
     src, _ = _png(tmp_path, "zones-0-128-255")
     out = tmp_path / "out.png"
     r = wmapp.watermark(src, str(out), text="@me", seed=1, blend="multiply", invisible=True, invisible_mode="spread")
-    assert wmapp.extract(str(out), mode="spread", ss_key=r.ss_key).text == "@me"
+    assert wmapp.extract(str(out), mode="spread", ss_seed=r.ss_seed).text == "@me"
     out_lsb = tmp_path / "out_lsb.png"
     wmapp.watermark(src, str(out_lsb), text="@me", seed=1, invisible=True, invisible_mode="lsb")
     assert wmapp.extract(str(out_lsb), mode="lsb").text == "@me"

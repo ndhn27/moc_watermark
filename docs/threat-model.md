@@ -36,6 +36,19 @@ who deliberately targets it with tools like:
   correlated pattern, simply averaging them out can estimate and
   subtract a "robust" watermark; this is the pixel-domain reason per-tile
   jitter matters here.
+- **Classical inpainting of the visible grid** — the visible text is thin
+  strokes (about 7% of the pixels at the defaults, 5% at alpha ≥ 40), and
+  a top-hat filter plus `cv2.inpaint` can find and fill them with no
+  knowledge of the scheme. On a smooth picture (the bundled demo) that
+  removes the mark cleanly; on textured photos the same blind filter
+  also catches real detail and repaints much of the picture, so the result
+  is visibly damaged. An attacker who knows where the strokes are (a
+  per-image mask, drawn by hand or recovered by a better detector) removes
+  it from every picture we tried, leaving small smudges. Jitter does not
+  change that. Numbers and caveats in
+  [Visible grid](visible-mark.md#what-the-grid-covers-and-what-it-costs-to-remove);
+  ML inpainting was not tried and should be expected to do better than
+  Telea.
 - **Adaptive / white-box optimization** — with access to the detector
   (or a good enough guess at the embedding scheme), directly optimizing
   a small perturbation to flip detection.

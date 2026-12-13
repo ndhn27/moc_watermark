@@ -1,8 +1,8 @@
 """Round-trip tests for the block-DCT spread-spectrum invisible watermark:
 wmcore.embed_spread_spectrum() paired with wmcore.find_spread_spectrum_payload()
 (exposed through extract_invisible.py's extract_spread_spectrum() for the CLI
-path too). See the module-level comment above embed_spread_spectrum() in
-wmcore.py for the full design rationale - these tests exist to pin down the
+path too). See the module docstring of wmcore/spread.py for the full
+design rationale - these tests exist to pin down the
 specific claims made there and in the README: survives JPEG recompression,
 survives a block-aligned crop, needs a reasonably sized image, and a wrong
 key is NOT a secrecy mechanism (unlike --seed, it can leak).
@@ -119,8 +119,8 @@ def test_survives_block_aligned_crop():
     # of this feature that keyed each block's spreading sequence to its
     # absolute (row, col) position - which silently broke decoding on ANY
     # crop, aligned or not, because the extractor only ever sees the
-    # cropped image's own local block coordinates. See the module comment
-    # above embed_spread_spectrum() in wmcore.py.
+    # cropped image's own local block coordinates. See the module docstring
+    # of wmcore/spread.py.
     img = _photo_like_rgba_image()
     stamped = wmcore.embed_spread_spectrum(img, TEXT, KEY)
     arr = np.array(stamped.convert("RGB"))
@@ -131,8 +131,8 @@ def test_survives_block_aligned_crop():
 def test_wrong_key_is_not_reliable_but_can_leak():
     # Document the actual, measured behavior rather than an idealized one:
     # a far-away wrong key should not decode the exact payload most of the
-    # time, but --ss-key is explicitly NOT a secrecy mechanism (see README
-    # and wmcore.py's module comment) - a nearby/lucky wrong key has a real,
+    # time, but --ss-seed is explicitly NOT a secrecy mechanism (see README
+    # and the module docstring of wmcore/spread.py) - a nearby/lucky wrong key has a real,
     # non-negligible chance of leaking through, so this only asserts that
     # the *majority* of a spread sample of wrong keys fail, not that all do.
     img = _photo_like_rgba_image()

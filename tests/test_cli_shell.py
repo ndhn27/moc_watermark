@@ -46,7 +46,28 @@ def test_single_file_prints_saved_and_the_generated_key_note(img, tmp_path):
     p = run("watermark.py", img, out, "--text", "x", "--invisible", "--invisible-mode", "spread")
     assert p.returncode == 0 and os.path.exists(out)
     lines = p.stdout.splitlines()
-    assert lines[0].startswith("Note: no --ss-key given") and lines[-1] == f"Saved: {out}"
+    assert lines[0].startswith("Note: no --ss-seed given") and lines[-1] == f"Saved: {out}"
+
+
+def test_the_former_ss_key_flag_still_works_but_help_only_shows_ss_seed(img, tmp_path):
+    outs = []
+    for flag in ("--ss-seed", "--ss-key"):
+        out = str(tmp_path / f"o{flag}.png")
+        p = run("watermark.py", img, out, "--text", "@me", "--seed", "1", "--invisible", "--invisible-mode", "spread", flag, "4242")
+        assert p.returncode == 0 and "no --ss-seed given" not in p.stdout, (flag, p.stderr)
+        r = run("extract_invisible.py", out, "--mode", "spread", flag, "4242")
+        assert r.returncode == 0 and "@me" in r.stdout, (flag, r.stdout, r.stderr)
+        outs.append(open(out, "rb").read())
+    assert outs[0] == outs[1]
+    for script in ("watermark.py", "extract_invisible.py"):
+        listed = [line.split()[0] for line in run(script, "--help").stdout.splitlines() if line.strip().startswith("--")]
+        assert "--ss-seed" in listed and "--ss-key" not in listed, script
+
+
+def test_the_generated_seed_note_warns_that_it_is_not_a_secret(img, tmp_path):
+    p = run("watermark.py", img, str(tmp_path / "o.png"), "--text", "x", "--invisible", "--invisible-mode", "spread")
+    note = " ".join(p.stdout.split())
+    assert "NOT a secret key" in note and "65,536" in note and "shares this one seed" in note
 
 
 def test_invalid_input_is_an_argparse_usage_error(img, tmp_path):
@@ -57,6 +78,16 @@ def test_invalid_input_is_an_argparse_usage_error(img, tmp_path):
         p = run("watermark.py", img, str(tmp_path / "o.png"), "--text", "x", *args)
         assert p.returncode == 2 and fragment in p.stderr and p.stderr.startswith("usage:"), args
     assert run("watermark.py", img, str(tmp_path / "o.png")).returncode == 2       # --text is required
+
+
+def test_a_request_the_image_cannot_carry_is_a_usage_error_not_a_traceback(tmp_path):
+    tiny = tmp_path / "tiny.png"
+    Image.fromarray(np.random.default_rng(3).integers(0, 255, (8, 8, 3), dtype=np.uint8), "RGB").save(tiny)
+    out = tmp_path / "o.png"
+    for mode in ("lsb", "spread"):
+        p = run("watermark.py", tiny, out, "--text", "x", "--invisible", "--invisible-mode", mode)
+        assert p.returncode == 2 and "too small" in p.stderr and p.stderr.startswith("usage:"), (mode, p.stderr)
+        assert "Traceback" not in p.stderr and not out.exists()
 
 
 def test_batch_mode_prints_the_run_summary(tmp_path, img):
@@ -76,7 +107,7 @@ def test_extract_exit_codes_and_messages(img, tmp_path):
     run("watermark.py", img, out, "--text", "x", "--invisible", "--invisible-text", "secret")
     hit = run("extract_invisible.py", out)
     assert hit.returncode == 0 and hit.stdout.strip() == "Hidden payload: secret"
-    miss = run("extract_invisible.py", img, "--mode", "spread", "--ss-key", "5")
+    miss = run("extract_invisible.py", img, "--mode", "spread", "--ss-seed", "5")
     assert miss.returncode == 1 and miss.stdout.startswith("No valid hidden payload found")
     bad = run("extract_invisible.py", out, "--mode", "spread")
-    assert bad.returncode == 2 and "--mode spread requires --ss-key" in bad.stderr
+    assert bad.returncode == 2 and "--mode spread requires --ss-seed" in bad.stderr

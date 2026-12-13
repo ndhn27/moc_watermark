@@ -30,7 +30,7 @@ test('with a server: panel appears, controls come from the schema, page boots cl
   assert.deepEqual(errors, []);
   assert.equal(doc.getElementById('server-panel').hidden, false);
   const rows = [...doc.querySelectorAll('#srv-options .srv-row')].map((r) => r.querySelector('label').htmlFor);
-  for (const id of ['srv-blend', 'srv-ink', 'srv-invisible', 'srv-invisible_mode', 'srv-ss_key', 'srv-author', 'srv-adaptive', 'srv-seed']) {
+  for (const id of ['srv-blend', 'srv-ink', 'srv-invisible', 'srv-invisible_mode', 'srv-ss_seed', 'srv-author', 'srv-adaptive', 'srv-seed']) {
     assert.ok(rows.includes(id), `${id} should be rendered`);
   }
   assert.ok(!rows.includes('srv-opacity') && !rows.includes('srv-spacing') && !rows.includes('srv-font_path'));
@@ -40,15 +40,15 @@ test('with a server: panel appears, controls come from the schema, page boots cl
 test('dependency rules from the schema drive which rows show', { skip }, async () => {
   const { doc, dom } = await boot(SERVER + '/');
   const row = (n) => doc.getElementById('srv-' + n).closest('.srv-row');
-  assert.equal(row('ss_key').hidden, true);
+  assert.equal(row('ss_seed').hidden, true);
   assert.equal(row('invisible_mode').hidden, true);
   const inv = doc.getElementById('srv-invisible');
   inv.checked = true; inv.dispatchEvent(new dom.window.Event('change'));
   assert.equal(row('invisible_mode').hidden, false);
-  assert.equal(row('ss_key').hidden, true, 'still lsb');
+  assert.equal(row('ss_seed').hidden, true, 'still lsb');
   const mode = doc.getElementById('srv-invisible_mode');
   mode.value = 'spread'; mode.dispatchEvent(new dom.window.Event('change'));
-  assert.equal(row('ss_key').hidden, false);
+  assert.equal(row('ss_seed').hidden, false);
   assert.equal(row('ss_alpha').hidden, false);
 });
 
@@ -73,4 +73,12 @@ test('without a server the page is exactly the old static tool', { skip }, async
   assert.equal(doc.getElementById('server-panel').hidden, true);
   assert.equal(doc.querySelectorAll('#srv-options .srv-row').length, 0);
   assert.match(doc.getElementById('footnote').textContent, /never uploaded/i);
+});
+
+test('the static tool jitters each tile by default (the checkbox is on) and the hint says it is not a removal defence', { skip }, async () => {
+  const { doc, errors } = await boot('http://127.0.0.1:9/');
+  assert.deepEqual(errors, []);
+  const box = doc.getElementById('wm-jitter');
+  assert.ok(box && box.checked, 'jitter is on by default');
+  assert.match(box.closest('.field').textContent, /not make the mark hard to erase/i);
 });

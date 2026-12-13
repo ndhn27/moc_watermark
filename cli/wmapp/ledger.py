@@ -14,7 +14,9 @@ output (--id) gets one row:
     output_name / output_sha256    the stamped result, hashed AFTER every layer
                                    (metadata, C2PA signing) was applied - the hash of
                                    the exact bytes handed out
-    invisible_mode, ss_key, ss_alpha   the hidden-mark scheme and its key (NULL if none)
+    invisible_mode, ss_key, ss_alpha   the hidden-mark scheme and its spread seed (NULL if none). The column is
+                                       still called ss_key, its name before the option became --ss-seed: it is a
+                                       storage name, kept so ledger files written earlier keep working.
     layers         JSON list of what actually carries the ID: grid, lsb|spread, metadata, c2pa
     spec_json      the request's settings, minus machine-local paths (font, certificate...)
 
@@ -27,7 +29,7 @@ What the ledger is not: a proof. It's a private lookup table on your machine.
 Anyone who can read an ID out of a file can copy it into another one; what the
 ledger's output_sha256 lets `extract` say is whether a suspect file is
 byte-identical to what was stamped or merely carries the same ID. The ledger
-holds ss_keys - keep the file private (it is created 0600) and don't publish it.
+holds spread seeds - keep the file private (it is created 0600) and don't publish it.
 
 Concurrency: batch workers are separate processes and each writes its own rows;
 SQLite serialises them (a 30 s busy timeout, BEGIN IMMEDIATE for the write).
@@ -44,7 +46,7 @@ from pathlib import Path
 
 from wmcore import wmid
 
-from .errors import SpecError
+from .errors import LedgerFileError, SpecError
 
 ENV_VAR = "WATERMARK_TOOL_LEDGER"
 DEFAULT_LEDGER_DIR = Path.home() / ".watermark-tool"
@@ -106,6 +108,7 @@ def _now():
 
 def _row_to_record(row):
     rec = dict(zip(_COLUMNS, row))
+    rec["ss_seed"] = rec["ss_key"]          # the column kept its old name (see the module docstring); callers use ss_seed
     rec["layers"] = json.loads(rec["layers"] or "[]")
     rec["spec"] = json.loads(rec.pop("spec_json") or "{}")
     return rec
@@ -138,7 +141,7 @@ class Ledger:
         try:
             conn = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
         except sqlite3.Error as exc:
-            raise SpecError(f"can't open the ledger at {self.path}: {exc}") from exc
+            raise LedgerFileError(f"can't open the ledger at {self.path}: {exc}") from exc
         return conn
 
     def _init_schema(self):
@@ -146,6 +149,17 @@ class Ledger:
         try:
             os.makedirs(parent, exist_ok=True)
             fresh = not os.path.exists(self.path)
+            if fresh:
+                # Create the file owner-only BEFORE SQLite touches it (it holds spread seeds). Creating it with the default
+                # mode and chmod-ing afterwards left a window in which another user could open it; SQLite also gives its
+                # journal / WAL files the main file's mode, so those are owner-only too. A zero-length file is a valid, empty
+                # SQLite database. O_EXCL: if someone else created it a moment ago, it is not "fresh" and is left as it is.
+                try:
+                    os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                except FileExistsError:
+                    fresh = False
+                except OSError:
+                    pass                            # let SQLite try (and report) - the chmod below is the fallback
             conn = self._connect()
             try:
                 conn.executescript(_SCHEMA)
@@ -156,13 +170,13 @@ class Ledger:
                 conn.close()
             if fresh:
                 try:
-                    os.chmod(self.path, 0o600)      # it holds ss_keys
+                    os.chmod(self.path, 0o600)      # (already so, unless the O_EXCL create above failed) - best effort, e.g. Windows
                 except OSError:
-                    pass                            # e.g. Windows: best effort
+                    pass
         except (OSError, sqlite3.Error) as exc:
-            raise SpecError(f"can't create or open the ledger at {self.path}: {exc}") from exc
+            raise LedgerFileError(f"can't create or open the ledger at {self.path}: {exc}") from exc
         if int(row[0]) > SCHEMA_VERSION:
-            raise SpecError(f"the ledger at {self.path} is schema version {row[0]}; this build understands "
+            raise LedgerFileError(f"the ledger at {self.path} is schema version {row[0]}; this build understands "
                             f"up to {SCHEMA_VERSION} - upgrade watermark-tool")
 
     def _read(self, sql, params=()):
@@ -172,13 +186,13 @@ class Ledger:
         try:
             return conn.execute(sql, params).fetchall()
         except sqlite3.DatabaseError as exc:
-            raise SpecError(f"the file at {self.path} isn't a usable ledger: {exc}") from exc
+            raise LedgerFileError(f"the file at {self.path} isn't a usable ledger: {exc}") from exc
         finally:
             conn.close()
 
     # -- writing -----------------------------------------------------------
 
-    def reserve(self, *, kind, input_path, spec_dict, invisible_mode=None, ss_key=None, ss_alpha=None,
+    def reserve(self, *, kind, input_path, spec_dict, invisible_mode=None, ss_seed=None, ss_alpha=None,
                 wm_id=None):
         """Allocate an ID and write its 'pending' row; returns the ID. Pass `wm_id`
         to claim a specific one (SpecError if it's malformed or already recorded)."""
@@ -191,7 +205,7 @@ class Ledger:
         input_sha = file_sha256(input_path)
         spec_clean = {k: v for k, v in spec_dict.items() if k not in _LOCAL_SPEC_KEYS and v is not None}
         spec_clean.pop("id_value", None)
-        params = [kind, os.path.basename(input_path), input_sha, invisible_mode, ss_key, ss_alpha,
+        params = [kind, os.path.basename(input_path), input_sha, invisible_mode, ss_seed, ss_alpha,
                   json.dumps(spec_clean, sort_keys=True, default=str)]
         conn = self._connect()
         try:
@@ -257,7 +271,7 @@ class Ledger:
         return [_row_to_record(r) for r in rows]
 
     def spread_keys(self):
-        """Distinct ss_keys of spread-spectrum stamps, newest first - what `extract` tries when you
+        """Distinct spread seeds of spread-spectrum stamps, newest first - what `extract` tries when you
         don't remember (or never saw) the key. A batch shares one key, so this is one per run, not per file."""
         rows = self._read("SELECT ss_key, MAX(created_utc) AS last FROM watermarks WHERE invisible_mode='spread' "
                           "AND ss_key IS NOT NULL GROUP BY ss_key ORDER BY last DESC, ss_key")
@@ -280,7 +294,7 @@ class Ledger:
 
 def describe(record, *, exact_match=None):
     """The human-readable lines for a ledger record (shared by extract's report and wm_ledger.py).
-    Never includes the ss_key or the settings - those are for the owner to fetch deliberately."""
+    Never includes the spread seed or the settings - those are for the owner to fetch deliberately."""
     when = record.get("created_utc") or "unknown time"
     what = record.get("input_name") or "unknown file"
     lines = [f"Ledger: stamped {when} from '{what}'"

@@ -1,10 +1,10 @@
 """Crop resync (wmcore/resync.py + extract's --resync): the spread-spectrum ID read from a copy that was CROPPED -
-left/right trims (the raster row length changes) and offsets that are not a multiple of 8 pixels (the block grid
+left/right trims (the raster row length changes, for an ID stamped in raster order) and offsets that are not a multiple of 8 pixels (the block grid
 moves). Measured numbers and limits: bench/results/CROP-NOTES.md."""
 
 import io
+import random
 import time
-import types
 
 import numpy as np
 import pytest
@@ -12,6 +12,7 @@ from PIL import Image
 
 import wmapp
 import wmcore
+from layouts import layout_context
 from wmcore import resync, spread, wmid
 
 KEY = 424242
@@ -25,9 +26,11 @@ def _image(w=640, h=480, seed=3):
     return Image.fromarray(arr.astype(np.uint8))
 
 
-def _stamp(img=None, key=KEY, wm_id=None):
+def _stamp(img=None, key=KEY, wm_id=None, layout="lattice"):
+    """`layout`: how the ID is laid over the blocks - "lattice" (what is stamped now) or "raster" (before it; layouts.py)."""
     wm_id = wm_id or wmid.generate()
-    marked = wmcore.embed_spread_spectrum((img or _image()).convert("RGBA"), wm_id, key).convert("RGB")
+    with layout_context(layout):
+        marked = wmcore.embed_spread_spectrum((img or _image()).convert("RGBA"), wm_id, key).convert("RGB")
     return marked, wm_id
 
 
@@ -56,10 +59,20 @@ def test_the_filter_gives_the_block_correlations_at_every_grid_offset():
 
 
 def test_the_stride_and_phase_search_contains_the_old_decoder_as_a_special_case():
-    marked, wm = _stamp()
+    # A picture stamped in raster order (before the lattice layout): the 112 x 112 search finds the copy's own width as the stride.
+    marked, wm = _stamp(layout="raster")
     grid = resync.grid_at(resync.correlation_map(resync.luma(marked), KEY), 0, 0)
     text, stride, phase, _confidence = resync.find_id_in_grid(grid)
     assert text == wm and stride == (marked.width // 8) % 112 and phase == 0
+
+
+def test_a_lattice_mark_is_found_with_the_fixed_slope_and_a_phase_that_follows_the_crop():
+    marked, wm = _stamp()
+    grid = lambda im: resync.grid_at(resync.correlation_map(resync.luma(im), KEY), 0, 0)
+    assert resync.find_id_in_grid(grid(marked))[:3] == (wm, spread.ID_LATTICE_SLOPE, 0)
+    # cut at block (R0, C0) = (5, 9): the 112 bits are rotated by ID_LATTICE_SLOPE * R0 + C0
+    text, stride, phase, _ = resync.find_id_in_grid(grid(marked.crop((72, 40, 600, 456))))
+    assert (text, stride, phase) == (wm, spread.ID_LATTICE_SLOPE, (spread.ID_LATTICE_SLOPE * 5 + 9) % 112)
 
 
 def test_a_grid_too_small_for_one_period_reads_nothing():
@@ -76,8 +89,9 @@ def test_a_grid_too_small_for_one_period_reads_nothing():
     (0, 37, 640, 480),            # top trim OFF the grid
     (37, 23, 590, 450),           # screenshot-like: every edge off the grid
 ])
-def test_crops_that_the_plain_decoder_cannot_read_are_read(box):
-    marked, wm = _stamp()
+@pytest.mark.parametrize("layout", ["lattice", "raster"])
+def test_crops_are_read_and_the_grid_offset_is_reported(box, layout):
+    marked, wm = _stamp(layout=layout)
     cropped = marked.crop(box)
     r = _read(cropped)
     assert r.text == wm and r.orientation == "none" and not r.budget_exhausted
@@ -85,8 +99,9 @@ def test_crops_that_the_plain_decoder_cannot_read_are_read(box):
 
 
 def test_the_plain_decoder_really_could_not_read_the_hard_ones():
-    # Guards the claim above: if the old decoder could read these, this file would prove nothing.
-    marked, wm = _stamp()
+    # Guards the claim above for RASTER marks: if the old decoder could read these, this file would prove nothing. (A lattice
+    # mark IS read by the plain decoder after a left/right trim - tests/test_id_lattice.py - which is the point of it.)
+    marked, wm = _stamp(layout="raster")
     for box in [(40, 0, 640, 480), (0, 37, 640, 480), (37, 23, 590, 450)]:
         corrs = spread.spread_spectrum_block_correlations(marked.crop(box), KEY)
         assert spread.find_spread_spectrum_id(corrs) != wm
@@ -147,12 +162,16 @@ def test_a_zero_budget_is_reported_as_not_finished_not_as_absent():
 
 # --- the known limit, pinned so nobody "fixes" it by guessing -------------------------------------------------
 
+_GCD_ID = "0FAAE7PJXF"   # pinned: "loses the mark" is about what MOST IDs do. With a random ID the 400 px crop below still reads by luck
+                         # for about 1 in 30 (19 of 600 random IDs measured, e.g. "EY0RVJW0PX"), which made this test fail now and then.
+
+
 def test_trimming_columns_below_gcd_of_width_and_period_loses_the_mark_for_good():
-    # 448 px = 56 blocks: g = gcd(56, 112) = 56, so any left/right trim leaves fewer than g columns. A property of
-    # the embedding, not of this decoder.
-    marked, wm = _stamp(_image(448, 320))
+    # RASTER marks only. 448 px = 56 blocks: g = gcd(56, 112) = 56, so any left/right trim leaves fewer than g columns. A
+    # property of the embedding, not of this decoder - and gone with the lattice layout (test_id_lattice.py).
+    marked, wm = _stamp(_image(448, 320), wm_id=_GCD_ID, layout="raster")
     assert _read(marked.crop((56, 0, 392, 320))).text != wm
-    wide, wm2 = _stamp(_image(1344, 320))            # 168 blocks: g = 56, so keeping >= 448 px is fine...
+    wide, wm2 = _stamp(_image(1344, 320), wm_id=_GCD_ID, layout="raster")   # 168 blocks: g = 56, so keeping >= 448 px is fine...
     assert _read(wide.crop((200, 0, 1100, 320))).text == wm2
     assert _read(wide.crop((200, 0, 600, 320))).text != wm2            # ...and keeping 400 px is not
 
@@ -164,22 +183,34 @@ def led(tmp_path):
     return str(tmp_path / "ledger.sqlite3")
 
 
-def _stamped_file(tmp_path, led, **stamp):
+# Two extract-level tests below need a crop that the PLAIN decoder cannot read, so that the re-alignment search is what reads it (or
+# runs out of budget). A crop off the 8-pixel grid usually is not read by the plain decoder, but for some (ID, key) pairs it is, even
+# 3 px off the grid (about 1 pair in 10 at a crop origin of (37, 23), 1 in 25 at (36, 21), measured on 40-80 random pairs), and with a
+# random pair per run that made these tests fail about one run in 10-25. So they stamp a pinned pair that was measured not to be read
+# by the plain decoder on the crops they use.
+_OFFGRID_ID, _OFFGRID_SEED = "0FAAE7PJXF", 7771
+
+
+def _stamped_file(tmp_path, led, layout="lattice", **stamp):
     src = tmp_path / "in.png"
     _image(1280, 960, seed=5).save(src)
     out = str(tmp_path / "out.png")
-    r = wmapp.watermark(str(src), out, text="@me", seed=3, stamp_id=True, ledger=led,
-                        invisible=True, invisible_mode="spread", **stamp)
+    with layout_context(layout):
+        r = wmapp.watermark(str(src), out, text="@me", seed=3, stamp_id=True, ledger=led,
+                            invisible=True, invisible_mode="spread", **stamp)
     return r, out
 
 
 def test_extract_reads_a_screenshot_style_crop_with_no_key_via_the_ledger(tmp_path, led):
-    r, out = _stamped_file(tmp_path, led)
+    r, out = _stamped_file(tmp_path, led, id_value=_OFFGRID_ID, ss_seed=_OFFGRID_SEED)
     shot = tmp_path / "shot.jpg"
-    _jpeg(Image.open(out).convert("RGB").crop((37, 23, 1230, 900)), 85).save(shot, quality=85)
+    # The crop starts at (36, 21): the grid is 4 and 3 pixels off, the worst case for the PLAIN decoder. At (37, 23), 3 and 1 pixels off,
+    # the plain decoder of a lattice mark reads it by itself for about 1 ID in 10 (6 of 60 random IDs, key-dependent), and then no
+    # re-alignment is needed, reported or tried - which is right, but not what this test is about.
+    _jpeg(Image.open(out).convert("RGB").crop((36, 21, 1229, 898)), 85).save(shot, quality=85)
     res = wmapp.extract(str(shot), ledger=led)
     assert res.found and res.wm_id == r.wm_id and res.scheme == "spread"
-    assert res.regrid == ((-23) % 8, (-37) % 8) and res.resync_tried
+    assert res.regrid == ((-21) % 8, (-36) % 8) and res.resync_tried
     assert res.to_dict()["cropped"] is True
     assert any("re-aligning" in ln and "cropped" in ln for ln in res.report_lines())
     spread_layer = {lr.layer: lr for lr in res.layers}["spread"]
@@ -187,12 +218,15 @@ def test_extract_reads_a_screenshot_style_crop_with_no_key_via_the_ledger(tmp_pa
 
 
 def _crop_read_with_a_given_key(tmp_path, led, **stamp):
-    r, out = _stamped_file(tmp_path, led, **stamp)
+    # RASTER marks: the premise is that the plain decoders cannot read this crop, which holds for the raster layout (a left trim
+    # changes the row length). A lattice mark is readable by the plain decoder after a whole-block trim, and after a small
+    # grid offset for some keys (measured), so the premise would not hold there.
+    r, out = _stamped_file(tmp_path, led, layout="raster", **stamp)
     shot = tmp_path / "shot.png"
     Image.open(out).convert("RGB").crop((37, 23, 1230, 900)).save(shot)
-    key = wmapp.extract(out, ledger=led).record["ss_key"]
-    assert wmapp.extract(str(shot), ss_key=key, use_ledger=False, resync_budget_seconds=60).wm_id == r.wm_id
-    off = wmapp.extract(str(shot), ss_key=key, use_ledger=False, resync=False)
+    key = wmapp.extract(out, ledger=led).record["ss_seed"]
+    assert wmapp.extract(str(shot), ss_seed=key, use_ledger=False, resync_budget_seconds=60).wm_id == r.wm_id
+    off = wmapp.extract(str(shot), ss_seed=key, use_ledger=False, resync=False)
     # Not `assert not off.found`: on a crop that holds no readable ID, the plain decoders now and then return a short
     # junk "payload" (measured on this very scenario: about 1 run in 15 - 38 of 560 - mostly from the
     # LSB layer, sometimes from the spread layer; one to six characters, never an ID), and then `found` is True and the
@@ -226,11 +260,11 @@ _LSB_JUNK_CROPS = [
 
 @pytest.mark.parametrize("wm_id, key", _LSB_JUNK_CROPS, ids=[c[0] for c in _LSB_JUNK_CROPS])
 def test_the_flag_check_holds_on_crops_where_the_lsb_layer_reads_junk(tmp_path, led, wm_id, key):
-    _crop_read_with_a_given_key(tmp_path, led, id_value=wm_id, ss_key=key)
+    _crop_read_with_a_given_key(tmp_path, led, id_value=wm_id, ss_seed=key)
 
 
 # Three stamps recorded on 2026-10-23 (Pillow 13.0.0; they reproduce identically on 12.1.1) whose cropped copy makes the SPREAD
-# layer's plain text decoder return junk ('a', '@', '`'). With --ss-key, that junk used to count as an answer: the crop search
+# layer's plain text decoder return junk ('a', '@', '`'). With --ss-seed, that junk used to count as an answer: the crop search
 # never ran and the real ID of the cropped copy was not read, silently (about 1 run in 100 of the test above). All three failed
 # the first assertion of _crop_read_with_a_given_key before _spread_with_given_key was fixed. Like the cases above, they have no
 # premise assertion: if the text decoder is ever tightened they still pass, and just stop exercising this branch.
@@ -239,7 +273,7 @@ _SPREAD_JUNK_CROPS = [("ZCD7XBRKTA", 1721159045), ("CAW6RM8J84", 1872830427), ("
 
 @pytest.mark.parametrize("wm_id, key", _SPREAD_JUNK_CROPS, ids=[c[0] for c in _SPREAD_JUNK_CROPS])
 def test_a_junk_text_from_the_spread_layer_does_not_stop_the_crop_search(tmp_path, led, wm_id, key):
-    _crop_read_with_a_given_key(tmp_path, led, id_value=wm_id, ss_key=key)
+    _crop_read_with_a_given_key(tmp_path, led, id_value=wm_id, ss_seed=key)
 
 
 def test_a_free_text_payload_read_with_a_key_comes_back_unchanged_after_the_crop_search(tmp_path):
@@ -249,18 +283,18 @@ def test_a_free_text_payload_read_with_a_key_comes_back_unchanged_after_the_crop
     src, out = tmp_path / "in.png", str(tmp_path / "out.png")
     _image(640, 480, seed=5).save(src)
     wmapp.watermark(str(src), out, text="@me", seed=3, invisible=True, invisible_mode="spread",
-                    invisible_text="HELLO-MARK", ss_key=KEY)
+                    invisible_text="HELLO-MARK", ss_seed=KEY)
 
     def spread(res):                       # the spread layer's own line: the headline can show the LSB layer's junk instead
         return {lr.layer: lr for lr in res.layers}["spread"]
 
-    res = wmapp.extract(out, ss_key=KEY, use_ledger=False)
+    res = wmapp.extract(out, ss_seed=KEY, use_ledger=False)
     assert spread(res).status == "text" and spread(res).text == "HELLO-MARK"
     assert res.wm_id is None and res.regrid is None
     assert res.resync_tried and not res.resync_budget_exhausted          # it ran, found no ID, and did not run out of time
-    off = wmapp.extract(out, ss_key=KEY, use_ledger=False, resync=False)
+    off = wmapp.extract(out, ss_seed=KEY, use_ledger=False, resync=False)
     assert spread(off).text == "HELLO-MARK" and not off.resync_tried     # --no-resync: exactly as before
-    late = wmapp.extract(out, ss_key=KEY, use_ledger=False, resync_budget_seconds=0)
+    late = wmapp.extract(out, ss_seed=KEY, use_ledger=False, resync_budget_seconds=0)
     assert spread(late).text == "HELLO-MARK" and late.resync_budget_exhausted
 
 
@@ -272,9 +306,9 @@ def test_an_uncropped_copy_is_not_reported_as_cropped(tmp_path, led):
 
 
 def test_resync_running_out_of_time_is_inconclusive_not_a_confirmed_absence(tmp_path, led):
-    r, out = _stamped_file(tmp_path, led)
+    r, out = _stamped_file(tmp_path, led, id_value=_OFFGRID_ID, ss_seed=_OFFGRID_SEED)
     shot = tmp_path / "shot.png"
-    Image.open(out).convert("RGB").crop((37, 23, 1230, 900)).save(shot)
+    Image.open(out).convert("RGB").crop((36, 21, 1229, 898)).save(shot)      # 4 and 3 px off the grid (see the test above for why not 37, 23)
     # mode="spread": the LSB layer reads a junk byte off some images (random pixels), and then the report says "Hidden payload"
     # instead of the not-found message this test is about - it made the test fail 1 full run in 3 before this.
     res = wmapp.extract(str(shot), ledger=led, mode="spread", resync_budget_seconds=0)
@@ -325,17 +359,19 @@ def _crop_video(src, dst, box):
 def test_a_cropped_video_is_read_frame_by_frame_and_says_it_needed_the_re_alignment(tmp_path):
     src = _pan_video(tmp_path / "in.mp4")
     out = str(tmp_path / "out.mp4")
+    # (ID and seed pinned, as for the extract tests above: the PLAIN decoder reads an off-grid crop of a lattice mark for some pairs, a
+    # frame here and there, and `off` below must read nothing)
     r = wmapp.watermark(src, out, text="@v", stamp_id=True, invisible=True, invisible_mode="spread",
-                        jitter_refresh_seconds=1.0, workers=2)
+                        jitter_refresh_seconds=1.0, workers=2, id_value=_OFFGRID_ID, ss_seed=_OFFGRID_SEED)
     cropped = _crop_video(out, str(tmp_path / "crop.mp4"), (37, 23, 301, 229))      # off-grid, width and height change
-    res = wmapp.extract(cropped, ss_key=r.ss_key, jitter_refresh_seconds=1.0, use_ledger=False)
+    res = wmapp.extract(cropped, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0, use_ledger=False)
     scan = res.video_scan
     assert res.found and res.wm_id == r.wm_id
     assert scan.hits >= scan.frames_checked // 2 and scan.regrid_hits == scan.hits
     assert any("looks cropped" in ln for ln in res.report_lines())
     assert res.to_dict()["video"]["regrid_hits"] == scan.regrid_hits
 
-    off = wmapp.extract(cropped, ss_key=r.ss_key, jitter_refresh_seconds=1.0, use_ledger=False, resync=False)
+    off = wmapp.extract(cropped, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0, use_ledger=False, resync=False)
     assert not off.found and off.video_scan.hits == 0
 
 
@@ -344,12 +380,12 @@ def test_an_uncropped_video_does_not_claim_re_alignment(tmp_path):
     out = str(tmp_path / "out.mp4")
     r = wmapp.watermark(src, out, text="@v", stamp_id=True, invisible=True, invisible_mode="spread",
                         jitter_refresh_seconds=1.0, workers=2)
-    res = wmapp.extract(out, ss_key=r.ss_key, jitter_refresh_seconds=1.0, use_ledger=False)
+    res = wmapp.extract(out, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0, use_ledger=False)
     assert res.found and res.video_scan.regrid_hits == 0
     assert not any("looks cropped" in ln for ln in res.report_lines())
 
 
-# --- v28: the label bug found by the user (a crop-only copy reported as mirrored), speed-ups, crop + resize ------------
+# --- the label bug (a crop-only copy reported as mirrored), speed-ups, crop + resize --------------------------------
 
 def test_the_stride_sums_by_fft_equal_the_brute_force_definition():
     rng = np.random.default_rng(0)
@@ -373,29 +409,35 @@ def test_the_vectorised_shift_scores_equal_the_per_offset_definition():
             assert fast[dy, dx] == pytest.approx(ref, rel=1e-4)
 
 
-@pytest.fixture
-def multi_key_ledger(tmp_path):
-    """A ledger holding 6 stamps with six different keys, as a real user's ledger does after a while."""
+def _multi_key_ledger(tmp_path, layout="lattice"):
     led = str(tmp_path / "ledger.sqlite3")
     stamps = []
     for i in range(6):
         src = tmp_path / f"in{i}.png"
         _image(640, 480, seed=60 + i).save(src)
         out = str(tmp_path / f"o{i}.png")
-        r = wmapp.watermark(str(src), out, text="@me", seed=3, stamp_id=True, ledger=led,
-                            invisible=True, invisible_mode="spread", ss_key=1000 + 7919 * i)
+        with layout_context(layout):
+            r = wmapp.watermark(str(src), out, text="@me", seed=3, stamp_id=True, ledger=led,
+                                invisible=True, invisible_mode="spread", ss_seed=1000 + 7919 * i)
         stamps.append((out, r.wm_id))
     return led, stamps
 
 
+@pytest.fixture
+def multi_key_ledger(tmp_path):
+    """A ledger holding 6 stamps with six different keys, as a real user's ledger does after a while."""
+    return _multi_key_ledger(tmp_path)
+
+
+@pytest.mark.parametrize("layout", ["lattice", "raster"])
 @pytest.mark.parametrize("op,label", [(None, None), (Image.FLIP_LEFT_RIGHT, "h"), (Image.FLIP_TOP_BOTTOM, "v"),
                                       (Image.ROTATE_180, "hv")])
-def test_with_a_ledger_of_several_keys_the_mirroring_label_is_the_real_one(tmp_path, multi_key_ledger, op, label):
+def test_with_a_ledger_of_several_keys_the_mirroring_label_is_the_real_one(tmp_path, layout, op, label):
     # The user's report: a copy that was only CROPPED came back "mirrored top-bottom". A wrong ledger key reads the real ID
     # a good part of the time (the key is not a secret), and the first key to read used to decide the orientation. The most
     # confident read over every key and orientation is the true key in the true orientation (2-3x the mass of any wrong
     # one in the measurement). 6 stamps x this orientation: every one must be labelled right, ID right.
-    led, stamps = multi_key_ledger
+    led, stamps = _multi_key_ledger(tmp_path, layout)
     for i, (out, wm) in enumerate(stamps):
         img = Image.open(out).convert("RGB")
         img = img.transpose(op) if op is not None else img
@@ -403,7 +445,10 @@ def test_with_a_ledger_of_several_keys_the_mirroring_label_is_the_real_one(tmp_p
         img.crop((37, 23, 590, 450)).save(shot)
         res = wmapp.extract(str(shot), ledger=led)
         assert res.wm_id == wm and res.flipped == label, (i, res.flipped, label)
-        assert res.regrid is not None                                # and it is reported as cropped
+        if layout == "raster" or op is not None:
+            # ...and it is reported as cropped. (A lattice copy that was not mirrored is often read by the PLAIN decoder, whatever
+            # its off-grid offset - that depends on the key - and is then not "re-aligned" at all, so nothing is reported.)
+            assert res.regrid is not None
 
 
 def test_a_mirrored_copy_that_is_not_cropped_is_not_reported_as_cropped(tmp_path, multi_key_ledger):
@@ -488,9 +533,14 @@ def test_the_prescreen_skips_the_full_search_for_every_pair_that_cannot_read(mon
     assert calls["n"] >= 6 * 4 * 3 and screened <= calls["n"] // 10     # exhaustive: 6 keys x 4 orientations x ~4 grids
 
 
+# The ID used to be drawn at random on every run. With the per-block strength map (bench/results/VISIBILITY-NOTES.md §7), a
+# crop at JPEG 40 loses the true key for a small share of IDs - 2 of 400 random draws on this host (e.g. VKJB18P8D6, 77 = a wrong
+# key that reads the same ID instead), the old uniform mark 0 of 400 - and that showed up as one red run in a full-suite run.
+# What this test pins is that the prescreen does not change the answer, so the IDs are fixed (seeded) and the pair is as
+# fixed as the circuit one below. The share itself is documented, not hidden.
 def test_the_prescreen_does_not_change_what_is_read_on_cropped_copies():
     for seed, q in [(1, None), (2, 85), (3, 60), (4, 40)]:
-        marked, wm = _stamp(_image(1024, 768, seed=seed), key=500 + seed)
+        marked, wm = _stamp(_image(1024, 768, seed=seed), key=500 + seed, wm_id=wmid.generate(random.Random(500 + seed)))
         img = marked.crop((37, 23, 900, 700))
         img = _jpeg(img, q) if q else img
         a = resync.find_spread_spectrum_id_resync(img, [9, 500 + seed, 77], prescreen=True)
@@ -523,6 +573,11 @@ def _circuit(w=640, h=480, seed=0, amp=60, trace=55):
 # 3.10 / 3.12 / 3.13 and on the lock file's versions as well as on the range-resolved ones (numpy 2.2.6 + Pillow 12.3.0 and
 # numpy 2.5.4 + Pillow 13.0.0), and the IDs that read, read everywhere. So the ID is pinned, and the pair is now as fixed as
 # the comment below says. IDs that did NOT read for (905, 1): 9P3P0CMKS0, 10K0EBHMVR, BSKPHZED62, ZT304FNM3C.
+#
+# That list was measured with the raster layout. With the lattice layout (spread.ID_LATTICE_SLOPE = 41) the ID still decides, but
+# a different set of IDs fails: over 30 random IDs, (905, 1) read 22 (raster: 29) and (903, 0) read 30 (raster: 30), and over 24
+# (key, host) pairs x 12 IDs the totals are level (bench/results/LATTICE-NOTES.md). Hence the pinned ID is a fixed, known-good draw
+# for this layout as well, not a claim of a rate; it reads on all five pairs below.
 _CIRCUIT_ID = "0FAAE7PJXF"
 
 
@@ -538,7 +593,7 @@ def test_a_dense_periodic_host_is_read_after_crop_and_resize_although_its_scale_
     r = resync.find_spread_spectrum_id_resync_scaled(copy, key)
     assert r.text == wm and r.factor == pytest.approx(4 / 3, rel=0.004)
     grid, vals = resync._sweep_all(resync.luma(copy), [resync.key_pattern(key)], resync.SCALE_RANGE,
-                                   time.monotonic() + 60, 256)
+                                   wmcore.Budget(60), 256)
     i = int(np.argmin(np.abs(grid - 4 / 3)))
     assert np.nanmax(vals[0][i - 3:i + 4]) < 1.9               # the statistic really is weak here: no threshold would do
 
@@ -639,31 +694,35 @@ def test_a_long_ledger_is_swept_in_rounds_and_the_right_key_is_found_in_the_firs
     assert r.keys_reached < len(keys) and took < 15          # not every key was swept: well under 60 x 0.4 s
 
 
-def test_running_out_of_time_on_a_long_ledger_says_how_many_keys_were_swept(monkeypatch):
+def test_running_out_of_budget_on_a_long_ledger_says_how_many_keys_were_swept(monkeypatch):
     # None of these 40 keys stamped the image (key 1 did) - but key 128 reads its ID anyway, whatever the ID is (8 of 8 random
-    # IDs; a wrong key reading the real ID is documented in the README), so "nothing is read" only holds if time runs out
-    # first. The old version raced a real 1.2 s budget against the first 6-key sweep round: 2.0 s on a 1-core sandbox (the
+    # IDs; a wrong key reading the real ID is documented in the README), so "nothing is read" only holds if the budget runs out
+    # first. The old version raced a real 1.2 s clock against the first 6-key sweep round: 2.0 s on a 1-core sandbox (the
     # test passed, with keys_reached == 0) but under 1.2 s on a faster CI runner, where the round finished, key 128 read the ID
-    # and the test failed (Python 3.10 job: text='9HMYQCRB8N', key=128, keys_reached=6, budget_exhausted=False). With the
-    # clock slowed to emulate a CPU 1.5x faster than the sandbox it failed the same way.
-    # Now the clock is the test's: it stands still while a round is swept and jumps past the budget when the round is done,
-    # so the search always runs out exactly after the first round, on any machine, and the report must say so.
+    # and the test failed (Python 3.10 job: text='9HMYQCRB8N', key=128, keys_reached=6, budget_exhausted=False). The budget is
+    # counted from a cost model now, not the clock, so the same budget ends the same way on any machine: here it is the
+    # exact cost of ONE sweep round, so the search runs out right after the first round and the report must say so.
     marked, _ = _stamp(_image(1024, 768, seed=61), key=1)
     copy = _jpeg(marked.resize((768, 576), Image.LANCZOS), 85)
     keys = list(range(100, 140))
-    now = [0.0]
-    monkeypatch.setattr(resync, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
     real_sweep = resync._sweep_all
+    first_round = []
 
-    def sweep_then_the_budget_is_gone(*args, **kwargs):
+    def sweep_and_record(*args, **kwargs):
         out = real_sweep(*args, **kwargs)
-        now[0] += 100.0
+        first_round.append(args[3].spent)               # (the budget: what one 6-key round cost)
         return out
 
-    monkeypatch.setattr(resync, "_sweep_all", sweep_then_the_budget_is_gone)
-    r = resync.find_spread_spectrum_id_resync_scaled(copy, keys, max_seconds=1.2)
+    monkeypatch.setattr(resync, "_sweep_all", sweep_and_record)
+    resync.find_spread_spectrum_id_resync_scaled(copy, keys, max_seconds=None)
+    one_round = first_round[0]
+    assert one_round > 0
+
+    r = resync.find_spread_spectrum_id_resync_scaled(copy, keys, max_seconds=one_round)
     assert r.text is None and r.budget_exhausted
-    assert r.keys_reached == resync.SCALE_CHUNK_KEYS < len(keys)               # one round of 6 was swept, then time was up
+    assert r.keys_reached == resync.SCALE_CHUNK_KEYS < len(keys)               # one round of 6 was swept, then the budget was gone
+    again = resync.find_spread_spectrum_id_resync_scaled(copy, keys, max_seconds=one_round)
+    assert again == r                                                          # and it ends the same way every time
 
 
 def test_extract_reports_how_far_the_crop_and_resize_search_got_when_a_big_ledger_runs_out_of_budget(tmp_path):
@@ -681,5 +740,56 @@ def test_extract_reports_how_far_the_crop_and_resize_search_got_when_a_big_ledge
     assert res.wm_id is None and res.budget_exhausted and res.scaled_keys_reached is not None
     assert res.scaled_keys_reached < 14
     text = " ".join(res.report_lines())
-    assert "the crop + resize search got through" in text and "of 14 ledger keys" in text
+    assert "the crop + resize search got through" in text and "of 14 ledger seeds" in text
     assert res.to_dict()["scaled_keys_reached"] == res.scaled_keys_reached
+
+
+# --- a free-text payload on an intact copy is not replaced by an ID the search made up -----------------------------------
+# Found when the OpenCV 4.9 run of the whole suite failed test_spread_spectrum_mark_round_trips_with_the_generated_key (the key
+# is random, so it had passed before): with the right key, a free-text spread payload ("@me") on an UNTOUCHED copy was read
+# back as a well-formed ID ('VRPTRVVTTP') for about 1 random key in 60 (5 of 300 and 3 of 150 draws; none of 600 after the
+# fix). The plain decode had read "@me" correctly, but a text payload is not an ID, so the crop search ran, and among its
+# hundreds of thousands of (stride, phase) readings of a repeating payload one now and then spelled a valid ID, which then won.
+# These four keys are recorded draws that did it (on this exact 640x480 picture and the same stamp).
+
+def _noisy_gradient(path, w=640, h=480, seed=1):
+    rng = np.random.default_rng(seed)
+    xx, yy = np.meshgrid(np.linspace(0, 255, w), np.linspace(0, 255, h))
+    arr = np.clip(np.stack([xx, yy, (xx + yy) / 2], -1) + rng.normal(0, 8, (h, w, 3)), 0, 255).astype(np.uint8)
+    Image.fromarray(arr, "RGB").save(path)
+    return str(path)
+
+
+@pytest.mark.parametrize("key", [1636063303, 1008474001, 2095415486, 637416425])
+def test_a_free_text_payload_is_not_replaced_by_an_id_the_crop_search_made_up(tmp_path, key):
+    src, out = _noisy_gradient(tmp_path / "in.png"), str(tmp_path / "out.png")
+    wmapp.watermark(src, out, text="@me", seed=7, invisible=True, invisible_mode="spread", ss_seed=key)
+    # what the search alone says about this copy: an ID that is not there (this is the made-up read being guarded against)
+    made_up = resync.find_spread_spectrum_id_resync(wmcore.load_image(out).convert("RGB"), key)
+    assert made_up.text is not None and wmid.parse(made_up.text)
+    res = wmapp.extract(out, ss_seed=key)
+    assert res.found and res.text == "@me" and res.regrid is None and res.flipped is None
+
+
+def test_the_energy_map_peaks_where_the_grid_starts():
+    """What the guard stands on: the offset at which a cropped copy's ID is read is the offset of strongest correlation, and an
+    uncropped copy peaks at the origin."""
+    marked, _ = _stamp()
+    assert divmod(int(np.argmax(resync.grid_shift_scores(marked, KEY))), 8) == (0, 0)
+    cropped = marked.crop((5, 3, marked.width, marked.height))
+    match = _read(cropped)
+    assert match.text is not None and match.orientation == "none"
+    scores = resync.grid_shift_scores(cropped, KEY)
+    assert divmod(int(np.argmax(scores)), 8) == match.shift and scores.shape == (8, 8)
+    mirrored = marked.transpose(Image.FLIP_LEFT_RIGHT)
+    assert resync.grid_shift_scores(mirrored, KEY).max() < resync.grid_shift_scores(mirrored, KEY, "h").max()   # the mark is in the mirrored view
+
+
+def test_a_real_crop_still_wins_over_a_junk_plain_text(tmp_path):
+    """The other side of the guard: a cropped ID stamp whose plain read is junk text keeps being read by the crop search
+    (the recorded cases of test_a_junk_text_from_the_spread_layer_does_not_stop_the_crop_search cover it further)."""
+    marked, wm_id = _stamp()
+    path = str(tmp_path / "c.png")
+    marked.crop((5, 3, marked.width - 9, marked.height - 2)).save(path)
+    res = wmapp.extract(path, ss_seed=KEY, use_ledger=False)
+    assert res.found and res.text == wm_id and res.regrid is not None

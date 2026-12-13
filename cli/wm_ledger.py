@@ -75,7 +75,7 @@ def main(argv=None):
             print(f"Output SHA-256: {rec['output_sha256']}")
         if args.secrets:
             print(f"Hidden mark: {rec.get('invisible_mode') or 'none'}"
-                  + (f", ss_key {rec['ss_key']}, ss_alpha {rec['ss_alpha']}" if rec.get("ss_key") is not None else ""))
+                  + (f", ss_seed {rec['ss_seed']}, ss_alpha {rec['ss_alpha']}" if rec.get("ss_seed") is not None else ""))
             print("Settings: " + json.dumps(rec["spec"], sort_keys=True))
         return 0
 

@@ -18,6 +18,22 @@ Nothing new to install: it uses `numpy`, `Pillow`, `opencv` (already in
 `tiff_*` probes in `experiments/` need more (`tifffile`, `imagecodecs`; both are in
 `requirements-dev.txt`, see *Extending*).
 
+## What is in here, and what is not in archives
+
+`bench/` is research material, about half of the repository's bytes (1.6 of 3.2 MB) and none of it needed to use the tool:
+
+| Part | Size | Used by | In `git archive` / "Download ZIP" |
+|---|---|---|---|
+| `*.py` at this level (the framework) | 1,900 lines, 89 KB | `tests/test_bench.py`, `tests/test_repost_roundtrip.py` | yes (the tests need it) |
+| `experiments/` (one-off probes) | 4,006 lines, 206 KB | nothing; each is the script behind a number in a note | yes (so a number can be re-measured) |
+| `results/*-NOTES.md` (what was found) | 14 files, ~200 KB | cited by `docs/` and by docstrings | yes |
+| `results/*/` and `results/*.txt` (raw tables, plots) | ~1.1 MB | nothing | **no**: `.gitattributes` marks them `export-ignore`; they stay in the git history |
+
+So an archive download is ~2.1 MB instead of ~3.2 MB, and `git clone` still has everything. To get the raw outputs in archives
+again, delete `.gitattributes`. To take `bench/` out of this repository altogether, `tests/test_bench.py` and
+`tests/test_repost_roundtrip.py` (and the `BENCH_DIR` line of `tests/conftest.py`) go with the framework, or are dropped;
+nothing in `cli/` or `web/` imports anything from here.
+
 ## What is measured
 
 | Metric | Definition | Why it is separate |
@@ -27,7 +43,7 @@ Nothing new to install: it uses `numpy`, `Pillow`, `opencv` (already in
 | **BER (raw)** | hard-decision error of every block (spread) or pixel (LSB) against the true tiled bit sequence, before combining repeats; 0.5 = noise | channel quality |
 | **BER (combined)** | per-bit error after summing every repeat at the true period/phase — what `spread.py`'s "processing gain" buys | shows a signal is still there even when raw BER is double-digit |
 | **FPR — unmarked** | any text returned ÷ images that were never stamped (also after JPEG / resize), exact Clopper–Pearson interval | a decoder that says "found: x" on nothing is wrong whatever x is |
-| **FPR — wrong key** | any text returned ÷ marked images decoded with a random other key; `payload recovered` counts exact leaks | measures the README's "~1 in 4 wrong keys still decode" (text payloads; `ss_id` reads IDs and leaks more — `results/P2-NOTES.md`) |
+| **FPR — wrong seed** | any text returned ÷ marked images decoded with a random other seed; `payload recovered` counts exact leaks (for IDs, see `experiments/seed_study.py`) | measures the README's "~1 in 4 wrong seeds still decode" (text payloads; `ss_id` reads IDs and leaks more — `results/P2-NOTES.md`; 15-41% on real photos, `results/SEED-NOTES.md`) |
 | **Runtime** | wall-clock embed and decode, p50 / p95, per image and per megapixel; rescale search separately, with `budget hit` counts | |
 | **PSNR** | embedding distortion (dB) | a guard rail: raising `--ss-alpha` makes detection look better monotonically, so every sweep needs its cost next to it |
 
@@ -198,7 +214,8 @@ machine*.
   and what the mirror-aware decoder costs; `id_decoder_probe.py`: where the ID-aware decoder
   beats the text one and how many payload bits are still wrong when it misses;
   `grid_id_interference.py`: does `--grid-id`
-  hurt the hidden mark?; `video_invisible_probe.py`: pre-implementation probe - embeds the same
+  hurt the hidden mark?; `seed_study.py`: how many patterns a seed picks, how often a wrong seed still reads the ID, what a
+  ledger full of seeds costs `extract`, and a per-block keyed prototype - `results/SEED-NOTES.md`; `video_invisible_probe.py`: pre-implementation probe - embeds the same
   `embed_spread_spectrum()` used for images into every frame of a synthetic panned video, encodes with
   real ffmpeg/libx264 (CRF, fps, crop, letterbox), decodes per frame - `results/P4-NOTES.md` for numbers;
   `video_alpha_sweep.py`: follow-up, does raising `alpha` close the CRF-23 gap `video_invisible_probe.py`
@@ -226,7 +243,7 @@ machine*.
   * `tiff_e2e_hidden_marks.py` - raw, LZW and JPEG-in-TIFF inputs with `--invisible-mode lsb` and `spread`: the
     output's compression, and whether the mark reads back.
 
-  What they showed at v34 (2026-10-21; Pillow 13.0.0, libtiff 4.7.2, tifffile 2026.10.15, imagecodecs 2026.10.10;
+  What they showed on 2026-10-21 ( Pillow 13.0.0, libtiff 4.7.2, tifffile 2026.10.15, imagecodecs 2026.10.10;
   the `tiff_e2e.py` line re-run on 2026-10-22, same versions, after `_watermark_image` started opening the input through a
   file object) - a snapshot, so re-run before relying on it. **Re-run `tiff_probe.py` whenever Pillow is upgraded:** it
   is the check that the file-object opening is still needed (and still enough):

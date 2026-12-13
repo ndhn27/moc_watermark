@@ -30,15 +30,15 @@ import sys; sys.path.insert(0, "cli")          # not pip-installable (yet): cli/
 import wmapp
 
 r = wmapp.watermark("in.jpg", "out.png", text="@me", blend="multiply",
-                    invisible=True, invisible_mode="spread")     # spread mark, key generated for you
-r.ss_key, r.c2pa, r.seconds                      # the key to read it back, "off"/"signed"/"failed", timing
+                    invisible=True, invisible_mode="spread")     # spread mark, seed generated for you
+r.ss_seed, r.c2pa, r.seconds                      # the key to read it back, "off"/"signed"/"failed", timing
 [n.message for n in r.notes]                     # everything the CLI would have printed - a library doesn't print
-wmapp.extract("out.png", mode="spread", ss_key=r.ss_key).text   # "@me"
-wmapp.extract("small.png", mode="spread", ss_key=r.ss_key, rescale=True)   # after a resize: search for the scale (see --rescale)
+wmapp.extract("out.png", mode="spread", ss_seed=r.ss_seed).text   # "@me"
+wmapp.extract("small.png", mode="spread", ss_seed=r.ss_seed, rescale=True)   # after a resize: search for the scale (see --rescale)
 
 r = wmapp.watermark("in.jpg", "out.jpg", text="@me", stamp_id=True, invisible=True, invisible_mode="spread")
 r.wm_id, r.id_layers                             # a short ID, and which layers carry it (see "Watermark ID & ledger")
-wmapp.extract("suspect.jpg").record              # no key needed: the ledger's keys are tried; the ID's record comes back
+wmapp.extract("suspect.jpg").record              # no seed needed: the ledger's seeds are tried; the ID's record comes back
 
 wmapp.watermark_batch("photos/", "marked/", wmapp.WatermarkSpec(text="@me", seed=7), workers=4)
 spec = wmapp.WatermarkSpec.from_mapping({"text": "@me", "opacity": 120})   # from JSON / a config file
@@ -59,7 +59,7 @@ that name a path on the machine running the code (`local=True`: font, certificat
 output) exist for the CLI/Python API and are refused over HTTP.
 
 What this does *not* unify: the static, client-side web mode is still its own small canvas
-implementation (different font, no jitter) and is an approximation of the real output, not a
+implementation (different font, its own jitter that does not reproduce the CLI's `--seed`) and is an approximation of the real output, not a
 copy of it; and video is CLI/Python only.
 
 ## Project structure
@@ -72,7 +72,7 @@ copy of it; and video is CLI/Python only.
 │   │   ├── options.py          #   THE option list -> CLI flags, WatermarkSpec/ExtractSpec, /api/schema
 │   │   ├── pipeline.py         #   prepare(), watermark(), watermark_file(), watermark_batch()
 │   │   ├── extraction.py       #   extract() (ID- and ledger-aware), verify(), capabilities()
-│   │   ├── ledger.py           #   the SQLite ledger behind --id: ID -> file, hashes, key, layers, settings
+│   │   ├── ledger.py           #   the SQLite ledger behind --id: ID -> file, hashes, seed, layers, settings
 │   │   └── limits.py, events.py, errors.py
 │   ├── watermark.py            # CLI shell over wmapp: images, batch, video
 │   ├── extract_invisible.py    # CLI shell: reads back either invisible-mark scheme (lsb or spread); with --id marks, the ID + its ledger record

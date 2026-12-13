@@ -1,9 +1,12 @@
 # Runs the whole test suite (pytest + the Node tests for web/index.html) on every push and pull request.
 #
-# Required: Python 3.12 with the EXACT versions in requirements-lock.txt - the environment the suite was checked in.
-# Informational: Python 3.10, 3.11 and 3.13 with the version RANGES in requirements.txt. They have not all been tried
-# by hand yet, so a failure there does not fail the run (the job still shows a red cross). When one of them has
-# passed a few times, set its `experimental` to false.
+# Required: Python 3.12 with the EXACT versions in requirements-lock.txt on ubuntu-24.04 - the environment the suite was checked in
+# (ffmpeg 6.1.1 from that image's apt). The OS is named here, not left to `ubuntu-latest`: GitHub is moving `ubuntu-latest` to Ubuntu 26.04
+# (announced for November 2026, gradually), whose apt installs ffmpeg 8.0.1, so the same label can give two different ffmpegs during the move.
+# Informational: the same lock on ubuntu-26.04 (ffmpeg 8.0.1: the video tests pass with a conda-forge 8.0.1 build locally, never run on a
+# real 26.04 runner), and Python 3.10, 3.11 and 3.13 with the version RANGES in requirements.txt. Each of the Python ones has passed the
+# whole suite once in a local venv (Ubuntu 24.04), but none has run here yet, so a failure there does not fail the run (the job still shows
+# a red cross). When one of them has passed a few times on GitHub, set its `experimental` to false.
 name: tests
 
 on:
@@ -21,18 +24,19 @@ concurrency:
 
 jobs:
   tests:
-    name: Python ${{ matrix.python }} (${{ matrix.deps }})
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python }} (${{ matrix.deps }}) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { python: "3.12", deps: requirements-lock.txt, experimental: false }
-          - { python: "3.13", deps: requirements-dev.txt, experimental: true }
-          - { python: "3.11", deps: requirements-dev.txt, experimental: true }
-          - { python: "3.10", deps: requirements-dev.txt, experimental: true }
+          - { os: ubuntu-24.04, python: "3.12", deps: requirements-lock.txt, experimental: false }
+          - { os: ubuntu-26.04, python: "3.12", deps: requirements-lock.txt, experimental: true }
+          - { os: ubuntu-24.04, python: "3.13", deps: requirements-dev.txt, experimental: true }
+          - { os: ubuntu-24.04, python: "3.11", deps: requirements-dev.txt, experimental: true }
+          - { os: ubuntu-24.04, python: "3.10", deps: requirements-dev.txt, experimental: true }
     steps:
       - uses: actions/checkout@v6
 
@@ -52,6 +56,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
+          # (what this run really got: the OS image, and the ffmpeg/ffprobe the tests will use)
+          grep PRETTY_NAME /etc/os-release
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
 
       - name: Install Python dependencies
         run: |

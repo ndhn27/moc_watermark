@@ -4,8 +4,8 @@
 
 ```bash
 pip install -r requirements.txt
-# or: pip install pillow numpy "opencv-python-headless<5" tqdm --break-system-packages
-# (OpenCV 5.x is not supported yet: --adaptive needs cv2.CascadeClassifier, which 5.0 dropped)
+# or: pip install pillow numpy opencv-python-headless tqdm --break-system-packages
+# (OpenCV 4.x and 5.x both work; --adaptive's face detector is the YuNet model in cli/wmcore/models/)
 # (video output with audio also needs an ffmpeg binary on PATH)
 ```
 
@@ -55,7 +55,7 @@ python3 cli/watermark.py input.jpg output.png --text "@yourhandle" \
 
 # invisible mark that survives JPEG recompression (spread-spectrum)
 python3 cli/watermark.py input.jpg output.jpg --text "@yourhandle" \
-    --invisible --invisible-mode spread --ss-key 20260918
+    --invisible --invisible-mode spread --ss-seed 20260918
 
 # content-adaptive placement: denser + darker over faces/main subject
 python3 cli/watermark.py input.jpg output.png --text "@yourhandle" \
@@ -68,9 +68,9 @@ python3 cli/c2pa_verify.py output.jpg
 
 # read back the invisible mark later (scans the whole image, not just one corner)
 python3 cli/extract_invisible.py output.png
-python3 cli/extract_invisible.py output.jpg --mode spread --ss-key 20260918
+python3 cli/extract_invisible.py output.jpg --mode spread --ss-seed 20260918
 # image was resized after stamping (slower; searches 0.5x-2x by default)
-python3 cli/extract_invisible.py resized.jpg --mode spread --ss-key 20260918 --rescale
+python3 cli/extract_invisible.py resized.jpg --mode spread --ss-seed 20260918 --rescale
 # --max-length caps how long a payload it will consider plausible while
 # scanning (default 10000 bytes); raise it only if you embedded something
 # longer than that with --invisible-text
@@ -78,7 +78,7 @@ python3 cli/extract_invisible.py resized.jpg --mode spread --ss-key 20260918 --r
 # a short ID per output, recorded in a ledger (see "Watermark ID & ledger")
 python3 cli/watermark.py input.jpg output.jpg --text "@yourhandle" --id \
     --invisible --invisible-mode spread
-python3 cli/extract_invisible.py suspect.jpg        # no key needed: the ledger has it
+python3 cli/extract_invisible.py suspect.jpg        # no seed needed: the ledger has it
 python3 cli/wm_ledger.py show K3M9-QXR2-T4
 ```
 
@@ -98,20 +98,20 @@ python3 cli/wm_ledger.py show K3M9-QXR2-T4
 | `--blend` | `alpha` | `alpha`, `multiply`, or `overlay` — how the mark mixes with the base pixels |
 | `--ink` | `0.32` | Mark darkness for `multiply`/`overlay`, 0–1 |
 | `--invisible` | off | Also embed a hidden backup mark; see `--invisible-mode` — video only supports `spread` |
-| `--invisible-mode` | `lsb` | `lsb` (pixel LSB, fast, no key, PNG-only, images only) or `spread` (block-DCT spread-spectrum, survives JPEG/H.264 recompression + block-aligned crop, needs `--ss-key`, works for video too) |
-| `--ss-key` | *(random, printed)* | Key for `--invisible-mode spread`. Reproducibility value like `--seed`, **not** a secrecy mechanism — see [Invisible marks](invisible-marks.md) |
-| `--ss-alpha` | `12.0` images / `20.0` video | Embedding strength for `--invisible-mode spread`. Higher survives harder recompression/noisier images at the cost of a small but real visual imprint |
+| `--invisible-mode` | `lsb` | `lsb` (pixel LSB, fast, no seed, PNG-only, images only) or `spread` (block-DCT spread-spectrum, survives JPEG/H.264 recompression + block-aligned crop, needs `--ss-seed`, works for video too) |
+| `--ss-seed` | *(random, printed)* | Seed for `--invisible-mode spread` (formerly `--ss-key`, still accepted). Reproducibility value like `--seed`, **not a secret key**: it picks one of 65,536 spreading patterns and a wrong seed still reads the mark (an ID 16–41% of the time on real photos) — see [Invisible marks](invisible-marks.md) |
+| `--ss-alpha` | `12.0` images / `20.0` video | Strength **ceiling** for `--invisible-mode spread`: busy blocks that hide the mark get this much, smooth blocks a fraction of it (never less than 20 %), saturated white/black blocks none. Higher survives harder recompression at the cost of a more visible imprint, mostly on smooth areas — see [Invisible marks](invisible-marks.md#how-loud-the-spread-mark-is) |
 | `--invisible-text` | *(same as `--text`)* | Text for the hidden mark (ignored with `--id`, which embeds the ID) |
 | `--id` | off | Stamp a short random watermark ID into every layer that can carry it and record it in the ledger; see [Watermark ID & ledger](id-and-ledger.md#watermark-id--ledger---id) |
 | `--id-value` | *(random)* | Use this specific ID (10 characters incl. check characters); must not already be in the ledger; not with `--batch` |
 | `--grid-id` | off | With `--id`: also print the ID in the visible grid text (works for video). Makes the grid text longer |
-| `--ledger` | `$WATERMARK_TOOL_LEDGER`, else `~/.watermark-tool/ledger.sqlite3` | Ledger file for `--id` (created `0600`; it stores spread-spectrum keys) |
+| `--ledger` | `$WATERMARK_TOOL_LEDGER`, else `~/.watermark-tool/ledger.sqlite3` | Ledger file for `--id` (created `0600`; it stores spread-spectrum seeds) |
 | `--author` | — | Author name, embedded in EXIF/PNG metadata (images only) |
 | `--copyright` | — | Copyright string, embedded in EXIF/PNG metadata (images only) |
 | `--adaptive` | off | Detect faces/high-detail "main subject" regions and increase density there (+ darkness for multiply/overlay) |
 | `--adaptive-strength` | `0.6` | 0-1, how strongly to boost density/darkness in detected regions |
 | `--adaptive-detail-weight` | `0.5` | 0-1, weight of the general detail signal relative to face detection |
-| `--face-cascade` | *(bundled)* | Path to a custom Haar cascade XML for face detection |
+| `--face-cascade` | *(bundled YuNet)* | Path to a custom face-detection model: a YuNet-format `.onnx` file, or a Haar cascade XML (needs OpenCV 4.x) |
 | `--adaptive-infill-divisor` | `2.0` | How much denser the extra grid is inside detected regions (spacing ÷ this) |
 | `--adaptive-preview` | — | Images, single-file only: save the detected sensitivity mask as a PNG, for tuning |
 | `--adaptive-track` | on | Video only: keep the sensitivity mask tracking the subject/camera across the clip (optical flow between periodic re-detections) instead of freezing it at frame 0. `--no-adaptive-track` for the old behavior |

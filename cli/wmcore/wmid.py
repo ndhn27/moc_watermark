@@ -1,9 +1,9 @@
 """Watermark IDs: the short token every layer of one stamped output carries.
 
 Why an ID instead of the long copyright/handle string the hidden marks used to
-carry: (1) the details - who, when, which file, which key, which settings -
+carry: (1) the details - who, when, which file, which seed, which settings -
 live in the ledger (wmapp/ledger.py), keyed by this ID, so `extract` can hand
-them back and no one has to remember an --ss-key; (2) a payload with a strict
+them back and no one has to remember an --ss-seed; (2) a payload with a strict
 shape can be told from junk (below); (3) it is small: 112 bits on the wire
 (4-byte length header + 10 bytes), which is what a future learned-watermark
 layer (StegaStamp/HiDDeN-style, 30-100 bits of capacity) could carry at all.
@@ -27,9 +27,9 @@ read off a screen or typed by hand):
 
 The check characters exist so a decoder can tell "a real ID with a bit error
 in it" and "random junk that happened to decode as UTF-8" from an intact ID -
-the LSB decoder in particular is documented to return short junk payloads from
-unmarked images (bench/README.md, false positives), and a payload with a strict
-shape is how that gets rejected. It is NOT a signature: anyone who can read an
+the LSB decoder in particular used to return short junk payloads from
+unmarked images (now needs two identical copies: bench/results/LSB-JUNK-NOTES.md),
+and a payload with a strict shape is how that gets rejected. It is NOT a signature: anyone who can read an
 ID can copy it into another file. The ledger records the stamped file's hash,
 which is what lets `extract` say "this is byte-identical to what I stamped" vs
 "same ID, different bytes".

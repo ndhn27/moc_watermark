@@ -21,6 +21,6 @@ against it with `--baseline` (details in [bench/README.md](../bench/README.md)).
 
 Each run writes `report.md` (detection rate with 95% intervals, raw and
 combined BER against oracle alignment, false-positive rate on unmarked images
-and on wrong keys, embed/decode/rescale runtime p50/p95) plus raw
+and on wrong seeds, embed/decode/rescale runtime p50/p95) plus raw
 per-trial records. See [bench/README.md](../bench/README.md) for definitions,
 how to read a report, and how to extend it.

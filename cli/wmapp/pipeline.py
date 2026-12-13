@@ -14,10 +14,10 @@ Entry points:
     watermark(input, output, spec=None, **options)   one file (image or video)
     watermark_batch(in_dir, out_dir, spec, ...)      a folder
     prepare(spec, ...)                               resolve run-level things once
-                                                     (dev cert, random ss_key)
+                                                     (dev cert, random ss_seed)
 
 prepare() exists because a few decisions must be made ONCE per run, not per
-file: a random --ss-key shared by every file in a batch, the dev certificate
+file: a random --ss-seed shared by every file in a batch, the dev certificate
 created before any worker process starts (creating it isn't lock-protected;
 see c2pa_provenance.get_or_create_dev_cert()), and - with --id - the ledger
 opened (so a bad path fails before any work). The watermark ID itself is NOT
@@ -27,6 +27,7 @@ watermark_batch() and long-lived callers call it explicitly and reuse the
 Prepared result.
 """
 
+import contextlib
 import os
 import random
 import time
@@ -69,15 +70,22 @@ class FileResult:
     output: str
     kind: str                                   # "image" | "video"
     seconds: float = 0.0
-    ss_key: Optional[int] = None                # the key needed to read a spread-spectrum mark back
+    ss_seed: Optional[int] = None                # the seed to read a spread-spectrum mark back with (not a secret)
     c2pa: str = "off"                           # "off" | "signed" | "failed"
     notes: list = field(default_factory=list)
     wm_id: Optional[str] = None                 # the ID stamped into this output (--id), canonical form
     id_layers: list = field(default_factory=list)   # which layers actually carry it: grid, lsb|spread, metadata, c2pa
 
+    @property
+    def ss_key(self):
+        """Former name of `ss_seed`, kept so code written against it keeps working."""
+        return self.ss_seed
+
     def to_dict(self):
         return {"input": self.input, "output": self.output, "kind": self.kind,
-                "seconds": round(self.seconds, 3), "ss_key": self.ss_key, "c2pa": self.c2pa,
+                "seconds": round(self.seconds, 3), "ss_seed": self.ss_seed,
+                "ss_key": self.ss_seed,            # deprecated: the former name of ss_seed, same value
+                "c2pa": self.c2pa,
                 "wm_id": self.wm_id, "id_layers": list(self.id_layers),
                 "notes": [n.to_dict() for n in self.notes]}
 
@@ -87,15 +95,22 @@ class BatchResult:
     output_dir: str
     results: list = field(default_factory=list)      # FileResult per success
     failures: list = field(default_factory=list)     # (input_path, error string) per failure
-    ss_key: Optional[int] = None
+    ss_seed: Optional[int] = None
     notes: list = field(default_factory=list)
 
     @property
     def ok(self):
         return not self.failures
 
+    @property
+    def ss_key(self):
+        """Former name of `ss_seed`, kept so code written against it keeps working."""
+        return self.ss_seed
+
     def to_dict(self):
-        return {"output_dir": self.output_dir, "ss_key": self.ss_key, "ok": self.ok,
+        return {"output_dir": self.output_dir, "ss_seed": self.ss_seed,
+                "ss_key": self.ss_seed,            # deprecated: the former name of ss_seed, same value
+                "ok": self.ok,
                 "results": [r.to_dict() for r in self.results],
                 "failures": [{"input": p, "error": e} for p, e in self.failures],
                 "notes": [n.to_dict() for n in self.notes]}
@@ -127,6 +142,13 @@ def prepare(spec=None, *, batch=False, on_note=None, **options):
         bus.info("adaptive_preview_batch",
                  "Note: --adaptive-preview isn't supported with --batch (one path, many images); ignored.")
         spec = spec.replace(adaptive_preview=None)
+
+    if spec.adaptive:
+        # Not an error: without a face detector the sensitivity map is the local-detail signal alone. But say so,
+        # once per run (workers in a batch resolve the detector the same way), instead of quietly doing less.
+        face_note = wmcore.face_detector_note(spec.face_cascade)
+        if face_note:
+            bus.warning("adaptive_face_detector", f"Warning: --adaptive: {face_note}.")
 
     if bool(spec.c2pa_cert) != bool(spec.c2pa_key):
         raise SpecError("--c2pa-cert and --c2pa-key must be given together")
@@ -176,16 +198,19 @@ def prepare(spec=None, *, batch=False, on_note=None, **options):
         bus.info("id_options_ignored",
                  "Note: --id-value/--grid-id/--ledger have no effect without --id; ignored.")
 
-    if spec.invisible and spec.invisible_mode == "spread" and spec.ss_key is None:
-        key = random.SystemRandom().randrange(1, 2**31)
-        spec = spec.replace(ss_key=key)
+    if spec.invisible and spec.invisible_mode == "spread" and spec.ss_seed is None:
+        seed = random.SystemRandom().randrange(1, 2**31)
+        spec = spec.replace(ss_seed=seed)
         bus.info(
-            "ss_key_generated",
-            f"Note: no --ss-key given, so a random one was generated for this run: {key}. "
-            f"SAVE THIS - it's required to read the spread-spectrum mark back later, with "
-            f"extract_invisible.py --mode spread --ss-key {key}. Every file in this run "
-            f"(including a --batch run) shares this one key.",
-            ss_key=key,
+            "ss_seed_generated",
+            f"Note: no --ss-seed given, so a random one was generated for this run: {seed}. SAVE IT - you need "
+            f"it to read the spread-spectrum mark back later, with extract_invisible.py --mode spread "
+            f"--ss-seed {seed} (a --id ledger records it for you). It is a seed, NOT a secret key: it only picks "
+            f"one of 65,536 spreading patterns, and a wrong seed still reads the mark about 1 time in 4 (a text "
+            f"payload) to 2 in 5 (an ID, on larger pictures). Anyone can read the mark without it, so it is not "
+            f"access control and not proof of ownership. Every file in this run (including a --batch run) shares "
+            f"this one seed, i.e. one identical pattern.",
+            ss_seed=seed,
         )
 
     return Prepared(spec, tuple(bus.items), batch)
@@ -208,7 +233,7 @@ def _prepare_id(spec, batch, bus):
     bus.info("id_ledger",
              f"Note: --id records every output in the ledger at {ledger.path}. Keep that file: it is what turns "
              f"an ID found in a suspect copy back into a file, a date and (for --invisible-mode spread) the "
-             f"key. It holds those keys, so don't share it.",
+             f"key. It holds those seeds, so don't share it.",
              ledger=ledger.path)
     if spec.invisible and spec.invisible_text:
         bus.info("id_text_ignored",
@@ -226,6 +251,23 @@ def _prepare_id(spec, batch, bus):
 # One file
 # ---------------------------------------------------------------------------
 
+# Output extensions whose encoder this tool runs lossy, so a mark that lives in the least-significant bits does
+# not survive the save (WebP is saved lossy - Pillow's default).
+_LOSSY_EXTS = (".jpg", ".jpeg", ".webp")
+
+
+@contextlib.contextmanager
+def _payload_refusals():
+    """The embedders refuse a payload the image or text can't carry (image too small, a control character in an
+    LSB text) with wmcore.PayloadError. That is a problem with the request, not a bug, so report it as the
+    SpecError every front-end already maps (HTTP 422, CLI usage error) instead of letting the HTTP adapter's
+    catch-all answer 500. Only PayloadError is converted: any other ValueError is still a bug and stays one."""
+    try:
+        yield
+    except wmcore.PayloadError as exc:
+        raise SpecError(str(exc)) from exc
+
+
 def _watermark_image(input_path, output_path, spec, bus, limits):
     """The still-image pipeline (formerly watermark.apply_watermark)."""
     limits.check_text(spec.text)
@@ -233,6 +275,18 @@ def _watermark_image(input_path, output_path, spec, bus, limits):
     # path: see that module for why. The extraction readers open images the same way, so both sides see one picture.
     # The size limit runs on the header only: nothing is decoded before it (rotation doesn't change w*h).
     base = wmcore.load_image(input_path, check=lambda im: limits.check_image(im.size, spec))
+    # The colour profile has to be taken now: every conversion below builds a new image that no longer carries it, and
+    # without it a Display P3 photo comes out looking like sRGB (muted). Only an RGB profile fits the RGB(A) pixels this
+    # pipeline saves; a gray or CMYK one is left out (CMYK input is converted to RGB without colour management here).
+    icc_profile = base.info.get("icc_profile")
+    if icc_profile and wmcore.icc_color_space(icc_profile) != "RGB":
+        bus.info(
+            "icc_dropped",
+            f"Note: the input's {wmcore.icc_color_space(icc_profile) or 'unrecognised'} colour profile was not "
+            f"carried over: the output is RGB, and that profile does not describe RGB pixels.",
+            space=wmcore.icc_color_space(icc_profile),
+        )
+        icc_profile = None
     # Phone photos are stored sideways with an EXIF Orientation tag. The output carries no EXIF
     # Orientation (save_with_metadata writes only the fields this tool owns), so bake the rotation into
     # the pixels first: otherwise a viewer that honoured the tag on the input shows the output turned,
@@ -274,25 +328,29 @@ def _watermark_image(input_path, output_path, spec, bus, limits):
     ink_for_blend = wmcore.build_ink_map(spec.ink, sensitivity_map, spec.adaptive_strength, spec.blend)
     watermarked = wmcore.composite(base, watermark_layer, mode=spec.blend, ink=ink_for_blend)
 
-    ss_key = None
+    ss_seed = None
     if spec.invisible:
         payload_text = wm_id or spec.invisible_text or spec.text
-        layers.append(spec.invisible_mode)
         if spec.invisible_mode == "spread":
-            if spec.ss_key is None:
+            if spec.ss_seed is None:
                 raise SpecError(
-                    "invisible_mode='spread' requires ss_key - prepare() resolves this once per "
-                    "run (see --ss-key) rather than each call picking its own."
+                    "invisible_mode='spread' requires ss_seed - prepare() resolves this once per "
+                    "run (see --ss-seed) rather than each call picking its own."
                 )
-            watermarked = wmcore.embed_spread_spectrum(
-                watermarked, payload_text, spec.ss_key,
-                alpha=spec.ss_alpha if spec.ss_alpha is not None else wmcore.DEFAULT_SS_ALPHA,
-            )
-            ss_key = spec.ss_key
+            with _payload_refusals():
+                watermarked = wmcore.embed_spread_spectrum(
+                    watermarked, payload_text, spec.ss_seed,
+                    alpha=spec.ss_alpha if spec.ss_alpha is not None else wmcore.DEFAULT_SS_ALPHA,
+                )
+            ss_seed = spec.ss_seed
+            layers.append("spread")
         else:
-            if output_path.lower().endswith((".jpg", ".jpeg", ".webp")):
+            if output_path.lower().endswith(_LOSSY_EXTS):
                 # WebP counts: this tool saves it lossy (Pillow's default), which wipes the LSB plane just as
-                # JPEG does - without this warning the mark would be lost with no sign of it.
+                # JPEG does - without this warning the mark would be lost with no sign of it. It is also why "lsb"
+                # is NOT added to `layers` here: an LSB mark the encoder wipes is not a layer that carries the ID,
+                # and claiming it would put it in the ledger and in "carried by: ..." for a file that doesn't have
+                # it. (Video does the same: no "lsb" when none can be embedded.)
                 lossy_name = "JPEG" if output_path.lower().endswith((".jpg", ".jpeg")) else "WebP (written lossy here)"
                 bus.warning(
                     "lsb_lossy_format",
@@ -301,11 +359,14 @@ def _watermark_image(input_path, output_path, spec, bus, limits):
                     f"Consider a .png output, or --invisible-mode spread which "
                     f"survives JPEG recompression.",
                 )
-            watermarked = wmcore.embed_invisible(watermarked, payload_text)
+            else:
+                layers.append("lsb")
+            with _payload_refusals():
+                watermarked = wmcore.embed_invisible(watermarked, payload_text)
 
     wmcore.save_with_metadata(
         watermarked, output_path, author=spec.author, copyright_text=spec.copyright_text,
-        notify=lambda message: bus.warning("exif_unavailable", message), wm_id=wm_id,
+        notify=lambda message: bus.warning("exif_unavailable", message), wm_id=wm_id, icc_profile=icc_profile,
     )
     if wm_id and wmcore.metadata.writes_wm_id(output_path):
         layers.append("metadata")
@@ -320,7 +381,7 @@ def _watermark_image(input_path, output_path, spec, bus, limits):
         c2pa_status = "signed" if ok else "failed"
         if ok and wm_id:
             layers.append("c2pa")
-    return ss_key, c2pa_status, layers
+    return ss_seed, c2pa_status, layers
 
 
 def _grid_text(spec, wm_id):
@@ -350,7 +411,7 @@ def _watermark_video(input_path, output_path, spec, bus, workers, show_progress)
     wm_id = spec.id_value if spec.stamp_id else None
     layers = ["grid"] if (wm_id and spec.grid_id) else []
 
-    ss_key = ss_alpha = ss_payload = None
+    ss_seed = ss_alpha = ss_payload = None
     if spec.invisible:
         if spec.invisible_mode == "lsb":
             bus.warning("video_lsb_unsupported",
@@ -358,17 +419,17 @@ def _watermark_video(input_path, output_path, spec, bus, workers, show_progress)
                         f"OpenCV mp4v fallback are both lossy) - no hidden mark was embedded for "
                         f"{output_path}. Use --invisible-mode spread for video.")
         else:
-            if spec.ss_key is None:
+            if spec.ss_seed is None:
                 raise SpecError(
-                    "invisible_mode='spread' requires ss_key - prepare() resolves this once per "
-                    "run (see --ss-key) rather than each call picking its own."
+                    "invisible_mode='spread' requires ss_seed - prepare() resolves this once per "
+                    "run (see --ss-seed) rather than each call picking its own."
                 )
-            ss_key = spec.ss_key
+            ss_seed = spec.ss_seed
             ss_alpha = spec.ss_alpha if spec.ss_alpha is not None else wmcore.DEFAULT_SS_ALPHA_VIDEO
             ss_payload = wm_id or spec.invisible_text or spec.text
             layers.append("spread")
 
-    if wm_id and not spec.grid_id and not spec.c2pa and ss_key is None:
+    if wm_id and not spec.grid_id and not spec.c2pa and ss_seed is None:
         bus.warning("video_id_not_embedded",
                     f"Warning: --id on a video only puts the ID in the visible grid (--grid-id) and the C2PA "
                     f"manifest (--c2pa) - neither was asked for, and no hidden pixel mark was embedded either "
@@ -388,7 +449,7 @@ def _watermark_video(input_path, output_path, spec, bus, workers, show_progress)
         c2pa=spec.c2pa, c2pa_cert=spec.c2pa_cert, c2pa_key=spec.c2pa_key,
         c2pa_alg=spec.c2pa_alg, c2pa_title=spec.c2pa_title,
         author=spec.author if spec.c2pa else None, wm_id=wm_id,
-        ss_key=ss_key, ss_alpha=ss_alpha, ss_payload=ss_payload,
+        ss_seed=ss_seed, ss_alpha=ss_alpha, ss_payload=ss_payload,
         notify=lambda message, level="info", code=None: bus.add(level, code or "video", message),
     )
     # video.py reports signing problems as a "c2pa_failed" note.
@@ -396,7 +457,7 @@ def _watermark_video(input_path, output_path, spec, bus, workers, show_progress)
                    "failed" if any(n.code == "c2pa_failed" for n in bus.items) else "signed")
     if wm_id and c2pa_status == "signed":
         layers.append("c2pa")
-    return ss_key, c2pa_status, layers
+    return ss_seed, c2pa_status, layers
 
 
 def watermark_file(input_path, output_path, prepared, *, workers=None, show_progress=False,
@@ -422,17 +483,17 @@ def watermark_file(input_path, output_path, prepared, *, workers=None, show_prog
         wm_id = ledger.reserve(
             kind=kind, input_path=input_path, spec_dict=spec.to_dict(),
             invisible_mode=spec.invisible_mode if hidden else None,
-            ss_key=spec.ss_key if spread else None, ss_alpha=resolved_alpha,
+            ss_seed=spec.ss_seed if spread else None, ss_alpha=resolved_alpha,
             wm_id=spec.id_value,
         )
         spec = spec.replace(id_value=wm_id)
 
     try:
         if kind == "video":
-            ss_key, c2pa_status, layers = _watermark_video(input_path, output_path, spec, bus,
+            ss_seed, c2pa_status, layers = _watermark_video(input_path, output_path, spec, bus,
                                                            workers or os.cpu_count() or 1, show_progress)
         else:
-            ss_key, c2pa_status, layers = _watermark_image(input_path, output_path, spec, bus, limits)
+            ss_seed, c2pa_status, layers = _watermark_image(input_path, output_path, spec, bus, limits)
         if ledger is not None:
             ledger.complete(wm_id, output_path, layers)
     except BaseException as exc:
@@ -453,7 +514,7 @@ def watermark_file(input_path, output_path, prepared, *, workers=None, show_prog
                  f"Watermark ID: {wmid.display(wm_id)} (carried by: {carried}); recorded in {ledger.path}. "
                  f"{'Read it back' if kind == 'image' else 'Look it up'} with: {readback}",
                  wm_id=wm_id, layers=list(layers), ledger=ledger.path)
-    return FileResult(input_path, output_path, kind, time.perf_counter() - t0, ss_key, c2pa_status, list(bus.items),
+    return FileResult(input_path, output_path, kind, time.perf_counter() - t0, ss_seed, c2pa_status, list(bus.items),
                       wm_id=wm_id, id_layers=list(layers))
 
 
@@ -464,7 +525,7 @@ def watermark(input_path, output_path, spec=None, *, workers=None, show_progress
         import wmapp
         result = wmapp.watermark("in.jpg", "out.png", text="@me", blend="multiply",
                                  invisible=True, invisible_mode="spread")
-        result.ss_key       # generated for you, since none was given
+        result.ss_seed       # generated for you, since none was given
         result.notes        # everything the CLI would have printed
 
     `spec` may be a WatermarkSpec, a dict, or a Prepared (from prepare()); any
@@ -491,7 +552,7 @@ def _stable_file_seed(base_seed, fname):
     """Deterministic per-file seed offset for batches, so every file gets its
     own jitter pattern instead of an identical (and itself detectable) one,
     while still being reproducible run-to-run for a given seed. Thin wrapper
-    around wmcore.derive_seed() - see there for why crc32."""
+    around wmcore.derive_seed()."""
     return wmcore.derive_seed(base_seed, fname)
 
 
@@ -519,7 +580,7 @@ def watermark_batch(input_dir, output_dir, prepared, *, workers=None, show_progr
         prepared = prepare(prepared, batch=True, on_note=lambda note: bus.forward([note]))
     spec = prepared.spec
     workers = workers or os.cpu_count() or 1
-    result = BatchResult(output_dir, ss_key=spec.ss_key if (spec.invisible and spec.invisible_mode == "spread") else None)
+    result = BatchResult(output_dir, ss_seed=spec.ss_seed if (spec.invisible and spec.invisible_mode == "spread") else None)
 
     os.makedirs(output_dir, exist_ok=True)
     files = sorted(f for f in os.listdir(input_dir) if f.lower().endswith(wmcore.IMAGE_EXTS + wmcore.VIDEO_EXTS))

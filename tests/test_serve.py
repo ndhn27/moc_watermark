@@ -62,7 +62,7 @@ def test_index_and_schema(server):
     assert status == 200 and schema["limits"]["max_pixels"] == wmapp.SERVER_LIMITS.max_pixels
     assert schema["capabilities"]["video"] is False and set(schema["capabilities"]) >= {"c2pa", "exif", "ffmpeg"}
     names = {o["name"] for o in schema["watermark"]}
-    assert {"blend", "ss_key", "invisible"} <= names
+    assert {"blend", "ss_seed", "invisible"} <= names
     assert not {"font_path", "c2pa_cert", "c2pa_key", "face_cascade", "adaptive_preview", "batch", "workers"} & names
 
 
@@ -72,18 +72,29 @@ def test_watermark_returns_image_bytes_and_a_result_header(server):
     assert status == 200 and headers["Content-Type"] == "image/png"
     assert Image.open(io.BytesIO(body)).size == (400, 300)
     meta = json.loads(headers["X-WM-Result"])
-    assert meta["ok"] and meta["kind"] == "image" and isinstance(meta["ss_key"], int) and meta["format"] == "png"
-    assert [n["code"] for n in meta["notes"]] == ["ss_key_generated"]
+    assert meta["ok"] and meta["kind"] == "image" and isinstance(meta["ss_seed"], int) and meta["format"] == "png"
+    assert [n["code"] for n in meta["notes"]] == ["ss_seed_generated"]
 
 
 def test_a_round_trip_over_http_recovers_the_hidden_text(server):
     _, headers, marked = call(server, "/api/watermark", _png(seed=3),
-                              {"spec": {"text": "@me", "invisible": True, "invisible_mode": "spread", "ss_key": 4242}})
-    status, _, raw = call(server, "/api/extract", marked, {"spec": {"ss_key": 4242}})
+                              {"spec": {"text": "@me", "invisible": True, "invisible_mode": "spread", "ss_seed": 4242}})
+    status, _, raw = call(server, "/api/extract", marked, {"spec": {"ss_seed": 4242}})
     out = json.loads(raw)
     assert status == 200 and out["found"] and out["text"] == "@me" and out["scheme"] == "spread"
-    status, _, raw = call(server, "/api/extract", marked, {"spec": {"ss_key": 1}})
+    status, _, raw = call(server, "/api/extract", marked, {"spec": {"ss_seed": 1}})
     assert status == 200 and json.loads(raw)["found"] is False
+
+
+def test_the_old_ss_key_name_still_works_over_http_and_the_response_carries_both(server):
+    _, headers, marked = call(server, "/api/watermark", _png(seed=3),
+                              {"spec": {"text": "@me", "invisible": True, "invisible_mode": "spread", "ss_key": 4242}})
+    meta = json.loads(headers["X-WM-Result"])
+    assert meta["ss_seed"] == 4242 and meta["ss_key"] == 4242            # ss_key: the deprecated copy
+    status, _, raw = call(server, "/api/extract", marked, {"spec": {"ss_key": 4242}})
+    assert status == 200 and json.loads(raw)["text"] == "@me"
+    status, err = error_of(server, "/api/extract", marked, {"spec": {"ss_key": 1, "ss_seed": 2}})
+    assert (status, err["code"]) == (422, "invalid_spec") and "former name of ss_seed" in err["message"]
 
 
 def test_output_format_can_be_chosen(server):
@@ -126,6 +137,71 @@ def test_derive_seed_from_matches_what_batch_mode_does(server):
 def test_bad_or_abusive_specs_are_refused(server, spec, status, code):
     got_status, err = error_of(server, "/api/watermark", _png(), {"spec": spec})
     assert (got_status, err["code"]) == (status, code), err
+
+
+@pytest.mark.parametrize("side, spec, fragment", [
+    (8, {"text": "x", "invisible": True, "invisible_mode": "lsb"}, "too small for an LSB"),
+    (8, {"text": "x", "invisible": True, "invisible_mode": "spread", "ss_seed": 5}, "too small for a spread-spectrum"),
+    (64, {"text": "x", "invisible": True, "invisible_mode": "lsb", "invisible_text": "a\x01b"}, "control characters"),
+], ids=["lsb-too-small", "spread-too-small", "lsb-control-character"])
+def test_a_payload_the_image_cannot_carry_is_422_not_500(server, side, spec, fragment):
+    status, err = error_of(server, "/api/watermark", _png(side, side), {"spec": spec})
+    assert (status, err["code"]) == (422, "invalid_spec") and fragment in err["message"], err
+
+
+def test_only_the_embedders_refusals_are_422_any_other_value_error_stays_a_500(server, monkeypatch, caplog):
+    import wmcore
+
+    def boom(*args, **kwargs):
+        raise ValueError("operands could not be broadcast together (secret detail in /srv/private/x.py)")
+
+    monkeypatch.setattr(wmcore, "embed_invisible", boom)
+    with caplog.at_level("ERROR", logger="wmapp.serve"):
+        status, err = error_of(server, "/api/watermark", _png(), {"spec": {"text": "x", "invisible": True}})
+    assert (status, err["code"]) == (500, "internal")
+    # The client learns THAT it failed and gets a reference - not what the exception said (type, text, paths)...
+    assert "broadcast" not in err["message"] and "ValueError" not in err["message"] and "/srv/private" not in err["message"]
+    ref = err["message"].split("reference ")[1].split(")")[0]
+    # ...the server log has all of it, under the same reference.
+    (record,) = [r for r in caplog.records if r.name == "wmapp.serve"]
+    assert ref in record.getMessage() and "/api/watermark" in record.getMessage()
+    assert record.exc_info and "broadcast" in str(record.exc_info[1]) and "/srv/private" in str(record.exc_info[1])
+
+
+def test_each_500_gets_its_own_reference(server, monkeypatch):
+    import wmcore
+    monkeypatch.setattr(wmcore, "embed_invisible", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    refs = {error_of(server, "/api/watermark", _png(), {"spec": {"text": "x", "invisible": True}})[1]["message"] for _ in range(3)}
+    assert len(refs) == 3
+
+
+def test_a_broken_ledger_does_not_tell_the_client_where_the_servers_files_are(tmp_path, caplog):
+    bad = tmp_path / "private-dir-name" / "ledger.sqlite3"
+    bad.parent.mkdir()
+    bad.write_bytes(b"this is not a sqlite database" * 20)
+    srv = serve.make_server(port=0, ledger=str(bad))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with caplog.at_level("ERROR", logger="wmapp.serve"):
+            status, err = error_of(srv, "/api/watermark", _png(), {"spec": {"text": "x", "stamp_id": True}})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert (status, err["code"]) == (500, "internal")
+    assert "private-dir-name" not in err["message"] and str(tmp_path) not in err["message"]
+    assert any("private-dir-name" in str(r.exc_info[1]) for r in caplog.records if r.exc_info)      # the operator can read it
+
+
+@pytest.mark.parametrize("cut", [0.5, 0.9])
+def test_a_truncated_upload_is_the_clients_415_not_a_500(server, cut):
+    data = _png(400, 300)
+    jpeg = io.BytesIO()
+    Image.open(io.BytesIO(data)).save(jpeg, "JPEG")
+    for body in (data[:int(len(data) * cut)], jpeg.getvalue()[:int(len(jpeg.getvalue()) * cut)]):
+        status, err = error_of(server, "/api/watermark", body, {"spec": {"text": "x"}})
+        assert (status, err["code"]) == (415, "bad_image"), (status, err)
+        status, err = error_of(server, "/api/extract", body, {"spec": {}})
+        assert (status, err["code"]) == (415, "bad_image"), (status, err)
 
 
 def test_dense_grid_is_refused_quickly_not_computed(server):
@@ -227,7 +303,7 @@ def id_server(tmp_path):
 
 
 def test_id_requests_record_into_the_servers_ledger_and_hide_its_path(id_server, tmp_path):
-    spec = {"text": "x", "seed": 1, "stamp_id": True, "invisible": True, "invisible_mode": "spread", "ss_key": 77}
+    spec = {"text": "x", "seed": 1, "stamp_id": True, "invisible": True, "invisible_mode": "spread", "ss_seed": 77}
     status, headers, body = call(id_server, "/api/watermark", _png(640, 480), {"spec": spec, "format": "png"})
     assert status == 200
     meta = json.loads(headers["X-WM-Result"])
@@ -235,11 +311,19 @@ def test_id_requests_record_into_the_servers_ledger_and_hide_its_path(id_server,
     assert str(tmp_path) not in json.dumps(meta)                      # the ledger path never reaches the client
     assert [n["code"] for n in meta["notes"] if n["code"].startswith("id_")] == ["id_ledger", "id_no_hidden_mark"][:1] + ["id_stamped"]
     ledger = wmapp.Ledger(str(tmp_path / "server-ledger.sqlite3"), create=False)
-    assert ledger.lookup(meta["wm_id"])["ss_key"] == 77
+    assert ledger.lookup(meta["wm_id"])["ss_seed"] == 77
     status, _, raw = call(id_server, "/api/extract", body, {"spec": {}})
     found = json.loads(raw)
     assert status == 200 and found["wm_id"] == meta["wm_id"] and found["exact_match"] is True
-    assert "ss_key" not in found["record"] and "ledger" not in found
+    assert "ss_seed" not in found["record"] and "ledger" not in found
+
+
+def test_a_refused_id_request_is_422_and_its_ledger_row_is_failed_not_pending(id_server, tmp_path):
+    spec = {"text": "x", "stamp_id": True, "invisible": True, "invisible_mode": "lsb"}
+    status, err = error_of(id_server, "/api/watermark", _png(8, 8), {"spec": spec})
+    assert status == 422 and err["code"] == "invalid_spec" and "too small" in err["message"]
+    (rec,) = wmapp.Ledger(str(tmp_path / "server-ledger.sqlite3"), create=False).recent()
+    assert rec["status"] == "failed" and "too small" in rec["note"]
 
 
 def test_a_client_cannot_name_a_ledger_file(id_server, tmp_path):

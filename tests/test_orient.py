@@ -8,7 +8,7 @@ What is pinned here, and why (measurements: bench/results/P3-NOTES.md):
   - the ID search goes over every orientation BEFORE the text decoder is consulted, so junk text from the
     unmirrored orientation cannot beat the right orientation's ID (a design bug caught before it shipped);
   - never-stamped images match nothing; orientations=("none",) is the old reader, result for result;
-  - `wmapp.extract` reports the mirroring (`flipped`, a report line, to_dict) for the --ss-key path, the ledger
+  - `wmapp.extract` reports the mirroring (`flipped`, a report line, to_dict) for the --ss-seed path, the ledger
     path, and the --rescale path (which checks the mirrorings first, then searches for a resize as before).
 """
 
@@ -141,9 +141,9 @@ def _stamped(tmp_path, led, name="out.png", **kw):
     src = str(tmp_path / "in.png")
     C.load_source(dict(kind="pink", w=320, h=240, seed=8)).convert("RGB").save(src)
     out = str(tmp_path / name)
-    # ss_key / ID pinned: both are random per stamp and the ID decoder is not universal (see test_id_ledger.py)
+    # ss_seed / ID pinned: both are random per stamp and the ID decoder is not universal (see test_id_ledger.py)
     r = wmapp.watermark(src, out, stamp_id=True, ledger=led, text="@me", seed=3, invisible=True,
-                        invisible_mode="spread", ss_key=kw.pop("ss_key", 20260922), id_value=kw.pop("id_value", "V2ACCRPDPV"))
+                        invisible_mode="spread", ss_seed=kw.pop("ss_seed", 20260922), id_value=kw.pop("id_value", "V2ACCRPDPV"))
     return r, out
 
 
@@ -159,7 +159,7 @@ def test_extract_reads_a_mirrored_copy_with_the_ledger_key_and_says_so(tmp_path,
     copy = _mirrored_copy(tmp_path, out, how, "mirrored.png")
     res = wmapp.extract(copy, ledger=led)
     assert res.found and res.wm_id == r.wm_id and res.scheme == "spread" and res.flipped == how
-    assert res.record and res.record["ss_key"] == r.ss_key
+    assert res.record and res.record["ss_seed"] == r.ss_seed
     assert res.keys_tried == res.keys_available == 1                # keys, not (key, mirroring) attempts
     assert any("flipping the image back" in ln and label in ln for ln in res.report_lines())
     assert res.to_dict()["flipped"] == how and res.to_dict(public=True)["flipped"] == how
@@ -168,14 +168,14 @@ def test_extract_reads_a_mirrored_copy_with_the_ledger_key_and_says_so(tmp_path,
 def test_extract_reads_a_mirrored_copy_with_a_given_key(tmp_path, led):
     r, out = _stamped(tmp_path, led)
     copy = _mirrored_copy(tmp_path, out, "h", "mirrored.png")
-    res = wmapp.extract(copy, mode="spread", ss_key=r.ss_key)
+    res = wmapp.extract(copy, mode="spread", ss_seed=r.ss_seed)
     assert res.found and res.text == r.wm_id and res.flipped == "h"
 
 
 def test_extract_finds_the_mirroring_before_it_runs_the_resize_search(tmp_path, led):
     r, out = _stamped(tmp_path, led)
     copy = _mirrored_copy(tmp_path, out, "v", "mirrored.png")
-    res = wmapp.extract(copy, mode="spread", ss_key=r.ss_key, rescale=True)
+    res = wmapp.extract(copy, mode="spread", ss_seed=r.ss_seed, rescale=True)
     assert res.found and res.text == r.wm_id and res.flipped == "v"
     assert res.rescaled_by is None and not res.budget_exhausted
 
@@ -185,7 +185,7 @@ def test_an_unmirrored_copy_reports_no_mirroring(tmp_path, led):
     res = wmapp.extract(out, ledger=led, use_ledger=True)
     assert res.found and res.flipped is None and res.to_dict()["flipped"] is None
     assert not any("flipping" in ln for ln in res.report_lines())
-    res = wmapp.extract(out, mode="spread", ss_key=r.ss_key)
+    res = wmapp.extract(out, mode="spread", ss_seed=r.ss_seed)
     assert res.found and res.flipped is None
 
 
@@ -195,11 +195,11 @@ def test_the_right_key_is_found_among_several_runs_on_a_mirrored_copy(tmp_path, 
         src = str(tmp_path / f"in{i}.png")
         C.load_source(dict(kind="pink", w=320, h=240, seed=20 + i)).convert("RGB").save(src)
         runs.append(wmapp.watermark(src, str(tmp_path / f"o{i}.png"), text="@me", seed=i, stamp_id=True, ledger=led,
-                                    invisible=True, invisible_mode="spread", ss_key=1000 + i))
+                                    invisible=True, invisible_mode="spread", ss_seed=1000 + i))
     copy = _mirrored_copy(tmp_path, str(tmp_path / "o1.png"), "hv", "m1.png")
     res = wmapp.extract(copy, ledger=led)
     assert res.found and res.wm_id == runs[1].wm_id and res.flipped == "hv"
-    assert res.record["ss_key"] == 1001 and res.keys_available == 3 and res.keys_tried == 3
+    assert res.record["ss_seed"] == 1001 and res.keys_available == 3 and res.keys_tried == 3
 
 
 def test_a_mirrored_text_payload_is_still_not_found_by_extract(tmp_path):
@@ -207,8 +207,8 @@ def test_a_mirrored_text_payload_is_still_not_found_by_extract(tmp_path):
     src = str(tmp_path / "in.png")
     C.load_source(dict(kind="pink", w=320, h=240, seed=8)).convert("RGB").save(src)
     out = str(tmp_path / "out.png")
-    wmapp.watermark(src, out, text="@me", seed=3, invisible=True, invisible_mode="spread", ss_key=7,
+    wmapp.watermark(src, out, text="@me", seed=3, invisible=True, invisible_mode="spread", ss_seed=7,
                     invisible_text="@yourhandle")
-    assert wmapp.extract(out, mode="spread", ss_key=7).text == "@yourhandle"
-    res = wmapp.extract(_mirrored_copy(tmp_path, out, "h", "m.png"), mode="spread", ss_key=7)
+    assert wmapp.extract(out, mode="spread", ss_seed=7).text == "@yourhandle"
+    res = wmapp.extract(_mirrored_copy(tmp_path, out, "h", "m.png"), mode="spread", ss_seed=7)
     assert res.text != "@yourhandle" and res.flipped is None

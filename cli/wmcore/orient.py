@@ -68,17 +68,22 @@ def unflip(arr, orientation):
 
 
 def _luma(rgb_image):
-    rgb = np.asarray(rgb_image.convert("RGB") if hasattr(rgb_image, "convert") else rgb_image, dtype=np.float64)
-    y, _, _ = spread._rgb_to_y(rgb)
-    return y
+    return spread._luma_plane(rgb_image)
+
+
+def _corrs(picture, orientation, key):
+    """The block correlations of `picture` (an HxWx3 array) read as `orientation`. A mirror is a view of the 8-bit
+    picture, so no float luma plane of the whole image - and no contiguous copy of it per orientation - is built: the
+    reader takes the strips it needs straight from the view."""
+    return spread._ss_correlations_from_coeffs(spread._band_coefficients(unflip(picture, orientation)), key)
 
 
 def find_spread_spectrum_id_oriented(rgb_image, key, orientations=ORIENTATIONS):
     """A watermark ID from `rgb_image` as it is or mirrored, or NO_MATCH. `orientations` are tried in order and
     the first that holds a check-valid ID wins (a wrong orientation never yields one, bar ~1e-10 per try)."""
-    y = _luma(rgb_image)
+    picture = spread._as_picture(rgb_image)
     for orientation in orientations:
-        corrs = spread._ss_correlations_from_luma(np.ascontiguousarray(unflip(y, orientation)), key)
+        corrs = _corrs(picture, orientation, key)
         wm_id = spread.find_spread_spectrum_id(corrs)
         if wm_id is not None:
             return OrientedMatch(wm_id, orientation)
@@ -91,10 +96,10 @@ def find_spread_spectrum_payload_or_id_oriented(rgb_image, key, max_length=10000
     (never on a mirrored orientation - see the module docstring for why). With orientations=("none",) this is
     spread.find_spread_spectrum_payload_or_id(), result for result.
     """
-    y = _luma(rgb_image)
+    picture = spread._as_picture(rgb_image)
     corrs_plain = None
     for orientation in orientations:
-        corrs = spread._ss_correlations_from_luma(np.ascontiguousarray(unflip(y, orientation)), key)
+        corrs = _corrs(picture, orientation, key)
         if orientation == "none":
             corrs_plain = corrs
         wm_id = spread.find_spread_spectrum_id(corrs)

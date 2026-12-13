@@ -40,9 +40,9 @@ def test_video_invisible_spread_round_trip(tmp_path):
     out = str(tmp_path / "out.mp4")
     r = wmapp.watermark(src, out, text="@niny", stamp_id=True, invisible=True, invisible_mode="spread",
                         jitter_refresh_seconds=1.0, workers=2)
-    assert r.kind == "video" and r.ss_key is not None and "spread" in r.id_layers
+    assert r.kind == "video" and r.ss_seed is not None and "spread" in r.id_layers
 
-    res = wmapp.extract(out, ss_key=r.ss_key, jitter_refresh_seconds=1.0)
+    res = wmapp.extract(out, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0)
     assert res.found and res.scheme == "spread" and res.wm_id == r.wm_id
     assert res.video_scan is not None
     assert res.video_scan.hits > 0
@@ -61,7 +61,7 @@ def test_video_invisible_not_found_still_reports_every_frame_checked(tmp_path):
 
     # The unstamped source, not "the stamped file with a wrong key": a wrong key reads the real ID some of the time
     # BY DESIGN (the key is not a secret - spread.py), so that version of this test was a coin flip on the random key.
-    res = wmapp.extract(src, ss_key=r.ss_key, jitter_refresh_seconds=1.0)
+    res = wmapp.extract(src, ss_seed=r.ss_seed, jitter_refresh_seconds=1.0)
     assert not res.found
     assert res.video_scan is not None
     assert res.video_scan.hits == 0
@@ -81,8 +81,8 @@ def test_video_invisible_key_actually_rotates_per_segment(tmp_path):
     r = wmapp.watermark(src, out, text="@niny", stamp_id=True, invisible=True, invisible_mode="spread",
                         jitter_refresh_seconds=0.5, workers=2)
 
-    matched = video_mod.scan_invisible(out, r.ss_key, jitter_refresh_seconds=0.5)
-    single_key = video_mod.scan_invisible(out, r.ss_key, jitter_refresh_seconds=0)
+    matched = video_mod.scan_invisible(out, r.ss_seed, jitter_refresh_seconds=0.5)
+    single_key = video_mod.scan_invisible(out, r.ss_seed, jitter_refresh_seconds=0)
     assert matched.hits == 24                     # every frame's derived key is the one it was embedded with
     assert single_key.hits < matched.hits          # only the one segment single_key's fixed key happens to match
 
@@ -96,11 +96,11 @@ def test_video_invisible_mode_lsb_skips_embedding_but_grid_and_id_still_work(tmp
     src = _pink_pan_video(tmp_path / "in4.mp4")
     out = str(tmp_path / "out4.mp4")
     r = wmapp.watermark(src, out, text="@niny", stamp_id=True, invisible=True, invisible_mode="lsb", workers=2)
-    assert r.ss_key is None and "spread" not in r.id_layers
+    assert r.ss_seed is None and "spread" not in r.id_layers
     assert any(n.code == "video_lsb_unsupported" for n in r.notes)
 
 
-def test_extract_video_without_ss_key_or_ledger_reports_nothing_found(tmp_path):
+def test_extract_video_without_ss_seed_or_ledger_reports_nothing_found(tmp_path):
     src = _pink_pan_video(tmp_path / "in5.mp4")
     out = str(tmp_path / "out5.mp4")
     wmapp.watermark(src, out, text="@niny", stamp_id=True, invisible=True, invisible_mode="spread", workers=2)
